@@ -1,6 +1,8 @@
 package io.legado.app.service
 
 import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.MediaItem
@@ -16,11 +18,15 @@ import io.legado.app.inkpaper.tts.BreezeApiClient
 import io.legado.app.inkpaper.tts.BreezeAudioCache
 import io.legado.app.inkpaper.tts.BreezeAuthException
 import io.legado.app.inkpaper.tts.BreezeCastStore
+import io.legado.app.inkpaper.tts.BreezeChapterPackStore
+import io.legado.app.inkpaper.tts.BreezeContentDigest
 import io.legado.app.inkpaper.tts.BreezeCreditExhaustedException
 import io.legado.app.inkpaper.tts.BreezeDramaMode
 import io.legado.app.inkpaper.tts.BreezePlaybackTracker
 import io.legado.app.inkpaper.tts.BreezeScriptParser
+import io.legado.app.inkpaper.tts.BreezeStudioClient
 import io.legado.app.inkpaper.tts.BreezeTtsConfig
+import io.legado.app.inkpaper.tts.ChapterAudioPack
 import io.legado.app.inkpaper.tts.DramaSpeechSegment
 import io.legado.app.inkpaper.tts.QuoteAttribution
 import io.legado.app.model.ReadAloud
@@ -35,6 +41,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -49,6 +58,27 @@ private const val BREEZE_PAUSE_PREFIX = "breeze-pause:"
 private const val INTRA_PARAGRAPH_PAUSE_MS = 120
 private const val INTER_PARAGRAPH_PAUSE_MS = 320
 
+/**
+ * Pure-JVM race guard for the single-segment hot swap: only replace the player item when the
+ * playback session, the currently playing media item and its segment metadata are all still
+ * the ones captured before the (slow) Studio regeneration started.
+ */
+internal fun canApplySegmentHotSwap(
+    activeSessionId: Long,
+    capturedSessionId: Long,
+    currentMediaId: String?,
+    capturedMediaId: String,
+    currentMetaSegmentId: String?,
+    capturedSegmentId: String,
+    currentIndex: Int,
+    mediaItemCount: Int,
+): Boolean {
+    return activeSessionId == capturedSessionId &&
+        currentMediaId == capturedMediaId &&
+        currentMetaSegmentId == capturedSegmentId &&
+        currentIndex in 0 until mediaItemCount
+}
+
 class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
 
     private val exoPlayer: ExoPlayer by lazy {
@@ -60,6 +90,7 @@ class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
     private var producerJob: Job? = null
     private var directorJob: Job? = null
     private var playIndexJob: Job? = null
+    private var regenJob: Job? = null
     private var playErrorCount = 0
 
     private val segmentMetaMap = ConcurrentHashMap<String, SegmentPlaybackMeta>()
@@ -75,6 +106,11 @@ class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
         val emotion: String,
         val voiceName: String,
         val directorBadge: String,
+        val bookHash: String = "",
+        val contentDigest: String = "",
+        val segmentId: String = "",
+        val text: String = "",
+        val isOfflinePack: Boolean = false,
     )
 
     override fun onCreate() {
@@ -86,9 +122,18 @@ class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
     override fun onDestroy() {
         invalidatePlaybackSession()
         cancelJobs()
+        _isRegeneratingSegment.value = false
         BreezePlaybackTracker.reset()
         super.onDestroy()
         exoPlayer.release()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_REGEN_CURRENT_SEGMENT) {
+            regenerateCurrentSegment()
+            return START_NOT_STICKY
+        }
+        return super.onStartCommand(intent, flags, startId)
     }
 
     override fun play() {
@@ -101,15 +146,19 @@ class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
             ReadBook.readAloud()
             return
         }
-        if (!BreezeTtsConfig.hasApiKey()) {
+        val hasOfflinePack = resolveCurrentChapterDigest()?.let { (bookHash, contentDigest, _) ->
+            BreezeChapterPackStore.instance.hasValidPack(bookHash, contentDigest)
+        } == true
+
+        if (!BreezeTtsConfig.canStartPlayback(hasOfflinePack = hasOfflinePack)) {
             BreezePlaybackTracker.update {
                 it.copy(
                     isRunning = true,
                     isBuffering = false,
-                    errorMessage = "请先在听书设置中填写 Breeze API Key",
+                    errorMessage = "请先在听书设置中填写 Breeze API Key 或配置本地 Studio 地址",
                 )
             }
-            toastOnUi("请先在听书设置中填写 Breeze API Key")
+            toastOnUi("请先在听书设置中填写 Breeze API Key 或配置本地 Studio 地址")
             pauseReadAloud()
             return
         }
@@ -183,6 +232,42 @@ class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
 
         producerJob = lifecycleScope.launch(IO) {
             try {
+                if (BreezeTtsConfig.preferChapterPack && (!readAloudByPage || paragraphMode)) {
+                    val resolved = resolveCurrentChapterDigest()
+                    if (resolved != null) {
+                        val (bookHash, contentDigest, logicalParagraphs) = resolved
+                        var pack = BreezeChapterPackStore.instance.loadPack(bookHash, contentDigest)
+                        if (pack == null &&
+                            BreezeTtsConfig.isLocalStudioMode() &&
+                            BreezeTtsConfig.studioBaseUrl.isNotBlank()
+                        ) {
+                            val statuses = BreezeStudioClient
+                                .getBookChaptersStatus(bookHash, fastProbe = true)
+                                .getOrNull()
+                            val ready = statuses?.any {
+                                it.contentDigest == contentDigest && it.status == "ready"
+                            } == true
+                            if (ready) {
+                                pack = BreezeStudioClient
+                                    .downloadChapterPack(bookHash, contentDigest)
+                                    .getOrNull()
+                            }
+                        }
+                        val packToPlay = pack
+                        if (packToPlay != null && isSessionActive(sessionId)) {
+                            val played = enqueueChapterPackFastPath(
+                                sessionId = sessionId,
+                                pack = packToPlay,
+                                paragraphsSnapshot = paragraphsSnapshot,
+                                logicalParagraphs = logicalParagraphs,
+                                firstIndex = firstIndex,
+                                initialTrimOffset = initialTrimOffset,
+                            )
+                            if (played) return@launch
+                        }
+                    }
+                }
+
                 if (BreezeCastStore.instance.getVoiceCatalog().isEmpty()) {
                     BreezeApiClient.syncVoices().onFailure { err ->
                         AppLog.put("Breeze 同步音色库失败: ${err.localizedMessage}", err)
@@ -196,6 +281,7 @@ class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
                     mode = dramaMode,
                     stylePreset = stylePreset,
                     knownCharacters = knownCharacters,
+                    maxCharsPerSegment = BreezeTtsConfig.effectiveMaxSegmentChars(),
                 )
 
                 val liveAttributions = ConcurrentHashMap<Int, QuoteAttribution>()
@@ -265,6 +351,7 @@ class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
                             mode = dramaMode,
                             stylePreset = stylePreset,
                             knownCharacters = knownCharacters,
+                            maxCharsPerSegment = BreezeTtsConfig.effectiveMaxSegmentChars(),
                         ).map { seg ->
                             seg.copy(charOffsetInParagraph = seg.charOffsetInParagraph + initialTrimOffset)
                         }
@@ -385,6 +472,142 @@ class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
         }
     }
 
+    /**
+     * Resolve `(bookHash, contentDigest, logicalParagraphs)` for the chapter currently being
+     * read, so the downloaded offline pack can be matched byte-for-byte with the PC Studio.
+     */
+    private fun resolveCurrentChapterDigest(): Triple<String, String, List<String>>? {
+        val bookUrl = ReadBook.book?.bookUrl?.takeIf { it.isNotBlank() } ?: return null
+        val chapter = textChapter ?: return null
+        // Always mirror InkBreezeStudioSheet's submission source, even in paragraph mode:
+        // `contentList` filters the title/dividers and may split long paragraphs, which
+        // would produce a different digest and miss the offline pack every single time.
+        val logicalParagraphs = chapter.getNeedReadAloud(0, false, 0)
+            .split("\n")
+            .filter { it.isNotEmpty() }
+            .ifEmpty { contentList.toList() }
+        if (logicalParagraphs.isEmpty()) return null
+        val bookHash = BreezeContentDigest.bookHash(bookUrl)
+        val contentDigest = BreezeContentDigest.computeContentDigest(
+            paragraphs = logicalParagraphs,
+            chapterTitle = chapter.title.orEmpty(),
+        ).contentDigest
+        return Triple(bookHash, contentDigest, logicalParagraphs)
+    }
+
+    /**
+     * Play a downloaded chapter pack directly from local Opus files.
+     *
+     * @return `true` when at least one media item was enqueued.
+     */
+    private suspend fun enqueueChapterPackFastPath(
+        sessionId: Long,
+        pack: ChapterAudioPack,
+        paragraphsSnapshot: List<String>,
+        logicalParagraphs: List<String>,
+        firstIndex: Int,
+        initialTrimOffset: Int,
+    ): Boolean {
+        val segments = pack.manifest.segments
+        if (segments.isEmpty()) return false
+        val logicalToRuntime = BreezeContentDigest.mapLogicalToRuntimeParagraphIndices(
+            logicalParagraphs = logicalParagraphs,
+            runtimeParagraphs = paragraphsSnapshot,
+        )
+        val startLogicalIndex = BreezeContentDigest.findLogicalIndexForRuntimeParagraph(
+            logicalToRuntime = logicalToRuntime,
+            runtimeIndex = firstIndex,
+        )
+        if (startLogicalIndex < 0) return false
+        val firstRawParagraph = paragraphsSnapshot.getOrNull(firstIndex).orEmpty()
+        val logicalStartOffset = (
+            initialTrimOffset - BreezeContentDigest.leadingTrimLength(firstRawParagraph)
+            ).coerceAtLeast(0)
+        val startIdx = BreezeContentDigest.resolveStartSegmentIndex(
+            segments = segments,
+            startParagraphIndex = startLogicalIndex,
+            logicalTrimOffset = logicalStartOffset,
+        )
+        if (startIdx < 0) return false
+
+        for (i in startIdx until segments.size) {
+            ensureSessionActive(sessionId)
+            val seg = segments[i]
+            // Pack segments are indexed by logical paragraph, while playback metadata and
+            // progress use the runtime (`contentList`) index.
+            val runtimeParagraphIndex = if (seg.paragraphIndex in logicalToRuntime.indices) {
+                logicalToRuntime[seg.paragraphIndex]
+            } else {
+                -1
+            }
+            val mediaId = "$BREEZE_MEDIA_PREFIX$sessionId:pack:$i"
+            val rawParagraph = if (runtimeParagraphIndex >= 0) {
+                paragraphsSnapshot.getOrNull(runtimeParagraphIndex).orEmpty()
+            } else {
+                ""
+            }
+            val indent = BreezeContentDigest.leadingTrimLength(rawParagraph)
+            val rawCharOffset = if (runtimeParagraphIndex >= 0) {
+                (seg.charOffsetInParagraph + indent).coerceIn(0, rawParagraph.length)
+            } else {
+                0
+            }
+            val rawCharLen = if (runtimeParagraphIndex >= 0) {
+                seg.charLength.coerceIn(0, (rawParagraph.length - rawCharOffset).coerceAtLeast(0))
+            } else {
+                0
+            }
+
+            segmentMetaMap[mediaId] = SegmentPlaybackMeta(
+                sessionId = sessionId,
+                paragraphIndex = runtimeParagraphIndex,
+                segmentIndex = seg.segmentIndex,
+                isLastInParagraph = if (runtimeParagraphIndex < 0) false else seg.isLastInParagraph,
+                charOffsetInParagraph = rawCharOffset,
+                charLength = rawCharLen,
+                speaker = seg.speaker.ifBlank {
+                    if (seg.isDialogue) "人物对白" else BreezeCastStore.NARRATOR_SPEAKER
+                },
+                emotion = seg.emotion,
+                voiceName = seg.voiceName,
+                directorBadge = "离线预制",
+                bookHash = pack.manifest.bookHash,
+                contentDigest = pack.manifest.contentDigest,
+                segmentId = seg.segmentId,
+                text = seg.text,
+                isOfflinePack = true,
+            )
+
+            val itemsToEnqueue = ArrayList<MediaItem>(2)
+            itemsToEnqueue.add(
+                MediaItem.Builder()
+                    .setUri(Uri.fromFile(pack.segmentFile(seg)))
+                    .setMediaId(mediaId)
+                    .build(),
+            )
+            if (i < segments.lastIndex) {
+                val pauseMs = seg.pauseAfterMs.coerceAtLeast(0)
+                if (pauseMs > 0) {
+                    // Local-only: packs are prefetched with their 48 kHz silence opus files,
+                    // so never block playback start on a network probe.
+                    val pauseFile = BreezeChapterPackStore.instance.getSilenceOpusFile(pauseMs)
+                        ?: BreezeAudioCache.instance.getOrCreateSilenceFile(
+                            durationMs = pauseMs,
+                            wavBytes = generateSilentWavBytes(pauseMs),
+                        )
+                    itemsToEnqueue.add(
+                        MediaItem.Builder()
+                            .setUri(Uri.fromFile(pauseFile))
+                            .setMediaId("$BREEZE_PAUSE_PREFIX$sessionId:$pauseMs")
+                            .build(),
+                    )
+                }
+            }
+            enqueueItemsWithBackpressure(sessionId, itemsToEnqueue)
+        }
+        return true
+    }
+
     private suspend fun fetchOrGetCachedAudio(
         sessionId: Long,
         modelId: String,
@@ -400,19 +623,18 @@ class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
             BreezePlaybackTracker.update { it.copy(isBuffering = true) }
         }
 
-        val stream = BreezeApiClient.streamSpeech(
+        val audioStream = BreezeApiClient.streamSpeechWithFormat(
             voiceId = voiceId,
             text = text,
             instruction = instruction,
             modelId = modelId,
         )
-        return stream.use { input ->
-            BreezeAudioCache.instance.writeStream(key, input) {
+        return audioStream.stream.use { input ->
+            BreezeAudioCache.instance.writeStream(key, audioStream.extension, input) {
                 ensureSessionActive(sessionId)
             }
         }
     }
-
     private fun preAnalyzeNextChapterScript(
         bookUrl: String,
         dramaMode: BreezeDramaMode,
@@ -433,6 +655,7 @@ class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
             mode = dramaMode,
             stylePreset = stylePreset,
             knownCharacters = knownCharacters,
+            maxCharsPerSegment = BreezeTtsConfig.effectiveMaxSegmentChars(),
         )
         lifecycleScope.launch(IO) {
             runCatching {
@@ -594,9 +817,17 @@ class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
                 emotion = meta.emotion,
                 voiceName = meta.voiceName,
                 directorBadge = meta.directorBadge,
+                bookHash = meta.bookHash,
+                contentDigest = meta.contentDigest,
+                segmentId = meta.segmentId,
+                currentText = meta.text,
+                isOfflinePack = meta.isOfflinePack,
                 errorMessage = null,
             )
         }
+
+        // Chapter-title announcements (paragraphIndex == -1) must not move reading progress.
+        if (meta.paragraphIndex < 0) return
 
         if (paragraphMode) {
             if (!pause) {
@@ -683,6 +914,8 @@ class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
         producerJob = null
         directorJob?.cancel()
         directorJob = null
+        regenJob?.cancel()
+        regenJob = null
     }
 
     private fun isSessionActive(sessionId: Long): Boolean = playbackSessionId.get() == sessionId
@@ -693,7 +926,153 @@ class BreezeReadAloudService : BaseReadAloudService(), Player.Listener {
         }
     }
 
+    /**
+     * Re-synthesise the segment that is playing right now through the PC Studio, hot-swap the
+     * refreshed Opus file into the player without restarting the chapter, and never touch the
+     * player when the user already moved to another sentence/chapter in the meantime.
+     */
+    private fun regenerateCurrentSegment() {
+        if (regenJob?.isActive == true) return
+        regenJob = lifecycleScope.launch(Main.immediate) {
+            var capturedMeta: SegmentPlaybackMeta? = null
+            try {
+                if (BreezeTtsConfig.studioBaseUrl.isBlank()) {
+                    toastOnUi("请先在听书设置中配置本地 Studio 地址")
+                    return@launch
+                }
+                val capturedSessionId = playbackSessionId.get()
+                val capturedIndex = exoPlayer.currentMediaItemIndex
+                val capturedItem = exoPlayer.currentMediaItem
+                val capturedMediaId = capturedItem?.mediaId.orEmpty()
+                val meta = segmentMetaMap[capturedMediaId]
+                capturedMeta = meta
+                if (capturedItem == null ||
+                    isPauseMediaItem(capturedItem) ||
+                    meta == null ||
+                    !isSessionActive(capturedSessionId) ||
+                    capturedIndex !in 0 until exoPlayer.mediaItemCount
+                ) {
+                    toastOnUi("当前句暂不支持重生成")
+                    return@launch
+                }
+                if (!meta.isOfflinePack ||
+                    meta.bookHash.isBlank() ||
+                    meta.contentDigest.isBlank() ||
+                    meta.segmentId.isBlank()
+                ) {
+                    toastOnUi("仅离线预制章节支持重生成当前句")
+                    return@launch
+                }
+
+                playIndexJob?.cancel()
+                exoPlayer.pause()
+                _isRegeneratingSegment.value = true
+                BreezePlaybackTracker.update {
+                    it.copy(isBuffering = true, directorBadge = "重生成中")
+                }
+
+                val (regenResult, updatedPack) = withContext(IO) {
+                    val result = BreezeStudioClient.regenerateSegment(
+                        bookHash = meta.bookHash,
+                        contentDigest = meta.contentDigest,
+                        segmentId = meta.segmentId,
+                    ).getOrThrow()
+                    val pack = BreezeChapterPackStore.instance.replaceSegmentAudioAndManifest(
+                        bookHash = meta.bookHash,
+                        contentDigest = meta.contentDigest,
+                        updatedSegment = result.segment,
+                        newPackVersion = result.packVersion,
+                        opusBytes = result.opusBytes,
+                    )
+                    result to pack
+                }
+
+                val nowIndex = exoPlayer.currentMediaItemIndex
+                val nowItem = exoPlayer.currentMediaItem
+                val nowMediaId = nowItem?.mediaId
+                val nowMetaSegmentId = nowMediaId?.let { segmentMetaMap[it]?.segmentId }
+                val canApply = canApplySegmentHotSwap(
+                    activeSessionId = playbackSessionId.get(),
+                    capturedSessionId = capturedSessionId,
+                    currentMediaId = nowMediaId,
+                    capturedMediaId = capturedMediaId,
+                    currentMetaSegmentId = nowMetaSegmentId,
+                    capturedSegmentId = meta.segmentId,
+                    currentIndex = nowIndex,
+                    mediaItemCount = exoPlayer.mediaItemCount,
+                )
+                if (!canApply) {
+                    // The user switched sentence/chapter or stopped: never touch the player.
+                    // The refreshed file is already published and applies on the next playback.
+                    restoreRegenTracking(meta.directorBadge)
+                    return@launch
+                }
+
+                segmentMetaMap[capturedMediaId] = meta.copy(
+                    speaker = regenResult.segment.speaker,
+                    emotion = regenResult.segment.emotion,
+                    voiceName = regenResult.segment.voiceName,
+                    text = regenResult.segment.text,
+                    directorBadge = "离线预制",
+                )
+                val newItem = MediaItem.Builder()
+                    .setUri(Uri.fromFile(updatedPack.segmentFile(regenResult.segment)))
+                    .setMediaId(capturedMediaId)
+                    .build()
+                exoPlayer.replaceMediaItem(nowIndex, newItem)
+                exoPlayer.seekTo(nowIndex, 0L)
+                exoPlayer.prepare()
+                applyLocalPlaybackSpeed()
+                if (pause) {
+                    resumeBasePlaybackState()
+                }
+                exoPlayer.play()
+                updateCurrentPlaybackTracking()
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                capturedMeta?.let { restoreRegenTracking(it.directorBadge) }
+                toastOnUi("重生成当前句失败: ${t.localizedMessage ?: "请检查 Studio 连接"}")
+            } finally {
+                _isRegeneratingSegment.value = false
+            }
+        }
+    }
+
+    /** Restore the tracker only when it still belongs to the aborted regeneration. */
+    private fun restoreRegenTracking(fallbackBadge: String) {
+        BreezePlaybackTracker.update { current ->
+            if (current.directorBadge == "重生成中") {
+                current.copy(isBuffering = false, directorBadge = fallbackBadge)
+            } else {
+                current
+            }
+        }
+    }
+
+    /** Sync the base service playing state without re-entering our ExoPlayer override. */
+    private fun resumeBasePlaybackState() {
+        super.resumeReadAloud()
+    }
+
     override fun aloudServicePendingIntent(actionStr: String): PendingIntent? {
         return servicePendingIntent<BreezeReadAloudService>(actionStr)
+    }
+
+    companion object {
+        const val ACTION_REGEN_CURRENT_SEGMENT =
+            "io.legado.app.service.action.BREEZE_REGEN_CURRENT_SEGMENT"
+
+        private val _isRegeneratingSegment = MutableStateFlow(false)
+        val isRegeneratingSegment: StateFlow<Boolean> = _isRegeneratingSegment.asStateFlow()
+
+        fun regenCurrentSegment(context: Context) {
+            if (BaseReadAloudService.isRun) {
+                val intent = Intent(context, BreezeReadAloudService::class.java).apply {
+                    action = ACTION_REGEN_CURRENT_SEGMENT
+                }
+                context.startService(intent)
+            }
+        }
     }
 }

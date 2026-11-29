@@ -17,6 +17,7 @@ data class CharacterCastEntry(
     val voiceName: String = "",
     val lockedByUser: Boolean = false,
     val lineCount: Int = 0,
+    val lastSeenChapterIndex: Int = -1,
 )
 
 data class AiCharacterHint(
@@ -35,11 +36,17 @@ data class ResolvedVoice(
 
 class BreezeCastStore(
     private val storeDirProvider: () -> File,
+    private val profileProvider: () -> String,
 ) {
+    constructor(storeDirProvider: () -> File) : this(storeDirProvider, { "" })
     private val lock = Any()
 
     @Volatile
     private var cachedCatalog: List<BreezeVoiceProfile>? = null
+
+    @Volatile
+    private var cachedCatalogProfile: String? = null
+
     private val bookCastCache = HashMap<String, MutableList<CharacterCastEntry>>()
 
     private fun dir(): File {
@@ -48,31 +55,56 @@ class BreezeCastStore(
         return folder
     }
 
-    private fun catalogFile(): File = File(dir(), "voices_catalog.json")
+    /** Effective backend profile: empty for legacy/cloud, otherwise e.g. `local_studio`. */
+    private fun currentProfile(): String {
+        val profile = profileProvider().trim()
+        return if (profile == CLOUD_PROFILE_ID) "" else profile
+    }
 
-    private fun bookCastFile(bookUrl: String): File {
+    private fun profileSuffix(profile: String): String {
+        return if (profile.isEmpty()) "" else "_$profile"
+    }
+
+    private fun catalogFile(profile: String): File {
+        return File(dir(), "voices_catalog${profileSuffix(profile)}.json")
+    }
+
+    private fun bookCastFile(bookUrl: String, profile: String): File {
         val hash = MessageDigest.getInstance("MD5")
             .digest(bookUrl.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
-        return File(dir(), "book_${hash}.json")
+        return File(dir(), "book_${hash}${profileSuffix(profile)}.json")
+    }
+
+    private fun bookCastCacheKey(bookUrl: String, profile: String): String {
+        return "$profile\u0000$bookUrl"
     }
 
     fun getVoiceCatalog(): List<BreezeVoiceProfile> = synchronized(lock) {
-        cachedCatalog?.let { return it }
-        val file = catalogFile()
-        if (!file.isFile || file.length() == 0L) return emptyList()
-        val parsed = runCatching {
-            val type = object : TypeToken<List<BreezeVoiceProfile>>() {}.type
-            GSON.fromJson<List<BreezeVoiceProfile>>(file.readText(Charsets.UTF_8), type).orEmpty()
-        }.getOrDefault(emptyList())
+        val profile = currentProfile()
+        if (cachedCatalogProfile == profile) {
+            cachedCatalog?.let { return it }
+        }
+        val file = catalogFile(profile)
+        val parsed = if (!file.isFile || file.length() == 0L) {
+            emptyList()
+        } else {
+            runCatching {
+                val type = object : TypeToken<List<BreezeVoiceProfile>>() {}.type
+                GSON.fromJson<List<BreezeVoiceProfile>>(file.readText(Charsets.UTF_8), type).orEmpty()
+            }.getOrDefault(emptyList())
+        }
         cachedCatalog = parsed
+        cachedCatalogProfile = profile
         parsed
     }
 
     fun saveVoiceCatalog(voices: List<BreezeVoiceProfile>) = synchronized(lock) {
+        val profile = currentProfile()
         cachedCatalog = voices
+        cachedCatalogProfile = profile
         runCatching {
-            catalogFile().writeText(GSON.toJson(voices), Charsets.UTF_8)
+            catalogFile(profile).writeText(GSON.toJson(voices), Charsets.UTF_8)
         }
     }
 
@@ -87,8 +119,10 @@ class BreezeCastStore(
     }
 
     private fun loadBookCastLocked(bookUrl: String): MutableList<CharacterCastEntry> {
-        bookCastCache[bookUrl]?.let { return it }
-        val file = bookCastFile(bookUrl)
+        val profile = currentProfile()
+        val cacheKey = bookCastCacheKey(bookUrl, profile)
+        bookCastCache[cacheKey]?.let { return it }
+        val file = bookCastFile(bookUrl, profile)
         val loaded = if (file.isFile && file.length() > 0L) {
             runCatching {
                 val raw = file.readText(Charsets.UTF_8)
@@ -102,14 +136,206 @@ class BreezeCastStore(
         } else {
             mutableListOf()
         }
-        bookCastCache[bookUrl] = loaded
+        bookCastCache[cacheKey] = loaded
         return loaded
     }
 
     private fun saveBookCastLocked(bookUrl: String, entries: List<CharacterCastEntry>) {
         runCatching {
-            bookCastFile(bookUrl).writeText(GSON.toJson(entries), Charsets.UTF_8)
+            bookCastFile(bookUrl, currentProfile()).writeText(GSON.toJson(entries), Charsets.UTF_8)
         }
+    }
+
+    /** Serialise the locally persisted cast for the given book (used for Studio sync). */
+    fun exportBookCastJson(bookUrl: String): String = synchronized(lock) {
+        GSON.toJson(loadBookCastLocked(bookUrl))
+    }
+
+    /**
+     * Merge a remote (Studio) cast into the local one by name/alias.
+     *
+     * User locks are protected: a lock pointing at a voice that is not part of the
+     * current catalog (`validVoiceIds`) is downgraded and re-picked locally instead
+     * of being kept broken or throwing.
+     */
+    fun mergeRemoteCast(
+        bookUrl: String,
+        remoteEntries: List<CharacterCastEntry>,
+        validVoiceIds: Set<String> = getVoiceCatalog().map { it.voiceId }.toSet(),
+        defaultNarratorId: String = "",
+        defaultMaleId: String = "",
+        defaultFemaleId: String = "",
+        defaultElderId: String = "",
+    ): List<CharacterCastEntry> = synchronized(lock) {
+        val entries = loadBookCastLocked(bookUrl)
+        val catalog = getVoiceCatalog()
+        for (raw in remoteEntries) {
+            val cleanName = raw.name.trim()
+            if (cleanName.isEmpty()) continue
+            val incoming = raw.copy(
+                name = cleanName,
+                aliases = raw.aliases.map { it.trim() }
+                    .filter { it.isNotEmpty() && it != cleanName }
+                    .distinct(),
+            )
+            val index = findCastIndex(entries, incoming)
+            if (index < 0) {
+                entries.add(incoming)
+            } else {
+                entries[index] = mergeCastPair(entries[index], incoming, validVoiceIds)
+            }
+        }
+        for (i in entries.indices) {
+            entries[i] = sanitizeMergedVoice(
+                entry = entries[i],
+                catalog = catalog,
+                usedEntries = entries,
+                validVoiceIds = validVoiceIds,
+                defaultNarratorId = defaultNarratorId,
+                defaultMaleId = defaultMaleId,
+                defaultFemaleId = defaultFemaleId,
+                defaultElderId = defaultElderId,
+            )
+        }
+        saveBookCastLocked(bookUrl, entries)
+        entries.toList()
+    }
+
+    private fun entryNames(entry: CharacterCastEntry): Set<String> {
+        return buildSet {
+            if (entry.name.isNotBlank()) add(entry.name)
+            for (alias in entry.aliases) {
+                if (alias.isNotBlank()) add(alias)
+            }
+        }
+    }
+
+    private fun findCastIndex(
+        entries: List<CharacterCastEntry>,
+        candidate: CharacterCastEntry,
+    ): Int {
+        val candidateNames = entryNames(candidate)
+        return entries.indexOfFirst { entry ->
+            entry.name == candidate.name || candidateNames.any { it in entryNames(entry) }
+        }
+    }
+
+    private fun mergeAliases(
+        current: CharacterCastEntry,
+        incoming: CharacterCastEntry,
+    ): List<String> {
+        val merged = LinkedHashSet<String>()
+        for (raw in current.aliases + incoming.name + incoming.aliases) {
+            val clean = raw.trim()
+            if (clean.isNotEmpty() && clean != current.name) merged.add(clean)
+        }
+        return merged.toList()
+    }
+
+    private fun isKnownVoice(voiceId: String, validVoiceIds: Set<String>): Boolean {
+        return validVoiceIds.isEmpty() || voiceId in validVoiceIds
+    }
+
+    private fun mergeCastPair(
+        current: CharacterCastEntry,
+        incoming: CharacterCastEntry,
+        validVoiceIds: Set<String>,
+    ): CharacterCastEntry {
+        val incomingLockUsable = incoming.lockedByUser && isKnownVoice(incoming.voiceId, validVoiceIds)
+        val incomingVoiceUsable = incoming.voiceId.isNotBlank() &&
+            isKnownVoice(incoming.voiceId, validVoiceIds)
+        val lockedByUser = incoming.lockedByUser || current.lockedByUser
+        val voiceId: String
+        val voiceName: String
+        when {
+            incomingLockUsable -> {
+                voiceId = incoming.voiceId
+                voiceName = incoming.voiceName
+            }
+            current.lockedByUser -> {
+                voiceId = current.voiceId
+                voiceName = current.voiceName
+            }
+            incomingVoiceUsable -> {
+                voiceId = incoming.voiceId
+                voiceName = incoming.voiceName
+            }
+            else -> {
+                voiceId = current.voiceId
+                voiceName = current.voiceName
+            }
+        }
+        return current.copy(
+            gender = if (incoming.gender.isBlank() || incoming.gender == "U") current.gender else incoming.gender,
+            ageGroup = if (incoming.ageGroup.isBlank() || incoming.ageGroup == "adult") current.ageGroup else incoming.ageGroup,
+            persona = incoming.persona.ifBlank { current.persona },
+            voiceId = voiceId,
+            voiceName = voiceName,
+            lockedByUser = lockedByUser,
+            lineCount = maxOf(current.lineCount, incoming.lineCount),
+            lastSeenChapterIndex = maxOf(current.lastSeenChapterIndex, incoming.lastSeenChapterIndex),
+            aliases = mergeAliases(current, incoming),
+        )
+    }
+
+    private fun sanitizeMergedVoice(
+        entry: CharacterCastEntry,
+        catalog: List<BreezeVoiceProfile>,
+        usedEntries: List<CharacterCastEntry>,
+        validVoiceIds: Set<String>,
+        defaultNarratorId: String,
+        defaultMaleId: String,
+        defaultFemaleId: String,
+        defaultElderId: String,
+    ): CharacterCastEntry {
+        if (!isKnownVoice(entry.voiceId, validVoiceIds)) {
+            if (entry.lockedByUser) {
+                val unlocked = entry.copy(lockedByUser = false, voiceId = "", voiceName = "")
+                return rePickMergedVoice(
+                    entry = unlocked,
+                    catalog = catalog,
+                    usedEntries = usedEntries,
+                    defaultNarratorId = defaultNarratorId,
+                    defaultMaleId = defaultMaleId,
+                    defaultFemaleId = defaultFemaleId,
+                    defaultElderId = defaultElderId,
+                )
+            }
+            return entry.copy(voiceId = "", voiceName = "")
+        }
+        val catalogName = catalog.firstOrNull { it.voiceId == entry.voiceId }?.name
+        return if (!catalogName.isNullOrBlank()) entry.copy(voiceName = catalogName) else entry
+    }
+
+    private fun rePickMergedVoice(
+        entry: CharacterCastEntry,
+        catalog: List<BreezeVoiceProfile>,
+        usedEntries: List<CharacterCastEntry>,
+        defaultNarratorId: String,
+        defaultMaleId: String,
+        defaultFemaleId: String,
+        defaultElderId: String,
+    ): CharacterCastEntry {
+        if (catalog.isEmpty()) {
+            return entry.copy(voiceId = "", voiceName = "")
+        }
+        val voiceId = pickVoiceFromCatalog(
+            catalog = catalog,
+            usedEntries = usedEntries,
+            gender = entry.gender,
+            ageGroup = entry.ageGroup,
+            narratorId = defaultNarratorId,
+            defaultMaleId = defaultMaleId,
+            defaultFemaleId = defaultFemaleId,
+            defaultElderId = defaultElderId,
+            persona = entry.persona,
+        )
+        return entry.copy(voiceId = voiceId, voiceName = nameForVoice(catalog, voiceId))
+    }
+
+    private fun nameForVoice(catalog: List<BreezeVoiceProfile>, voiceId: String): String {
+        if (voiceId.isBlank()) return ""
+        return catalog.firstOrNull { it.voiceId == voiceId }?.name ?: voiceId.take(12)
     }
 
     fun resolveVoiceForSegment(
@@ -120,6 +346,7 @@ class BreezeCastStore(
         defaultFemaleId: String,
         defaultElderId: String,
         persistNewCharacter: Boolean = true,
+        chapterIndex: Int = -1,
     ): ResolvedVoice = synchronized(lock) {
         val catalog = getVoiceCatalog()
         val fallbackVoiceId = defaultNarratorId.ifBlank {
@@ -159,9 +386,18 @@ class BreezeCastStore(
                     voiceId = validVoiceId,
                     voiceName = findVoiceName(validVoiceId),
                     lineCount = existing.lineCount + 1,
+                    lastSeenChapterIndex = if (chapterIndex >= 0) {
+                        maxOf(existing.lastSeenChapterIndex, chapterIndex)
+                    } else {
+                        existing.lastSeenChapterIndex
+                    },
                 )
                 entries[existingIdx] = updated
-                if (updated.lineCount == 1 || updated.lineCount % 5 == 0 || existing.voiceId != validVoiceId) {
+                if (updated.lineCount == 1 ||
+                    updated.lineCount % 5 == 0 ||
+                    existing.voiceId != validVoiceId ||
+                    existing.lastSeenChapterIndex != updated.lastSeenChapterIndex
+                ) {
                     saveBookCastLocked(bookUrl, entries)
                 }
                 return ResolvedVoice(
@@ -188,6 +424,7 @@ class BreezeCastStore(
                 voiceId = chosenId,
                 voiceName = findVoiceName(chosenId),
                 lineCount = 1,
+                lastSeenChapterIndex = chapterIndex,
             )
             entries.add(created)
             saveBookCastLocked(bookUrl, entries)
@@ -229,6 +466,7 @@ class BreezeCastStore(
         bookUrl: String,
         characterName: String,
         voice: BreezeVoiceProfile,
+        chapterIndex: Int = -1,
     ) = synchronized(lock) {
         val entries = loadBookCastLocked(bookUrl)
         val idx = entries.indexOfFirst { it.name == characterName || it.aliases.contains(characterName) }
@@ -238,6 +476,11 @@ class BreezeCastStore(
                 voiceId = voice.voiceId,
                 voiceName = voice.name,
                 lockedByUser = true,
+                lastSeenChapterIndex = if (chapterIndex >= 0) {
+                    maxOf(old.lastSeenChapterIndex, chapterIndex)
+                } else {
+                    old.lastSeenChapterIndex
+                },
             )
         } else {
             entries.add(
@@ -249,6 +492,7 @@ class BreezeCastStore(
                     voiceName = voice.name,
                     lockedByUser = true,
                     lineCount = 1,
+                    lastSeenChapterIndex = chapterIndex,
                 ),
             )
         }
@@ -343,6 +587,7 @@ class BreezeCastStore(
         defaultMaleId: String,
         defaultFemaleId: String,
         defaultElderId: String,
+        chapterIndex: Int = -1,
     ) = synchronized(lock) {
         val entries = loadBookCastLocked(bookUrl)
         val catalog = getVoiceCatalog()
@@ -360,6 +605,11 @@ class BreezeCastStore(
                 val nextGender = if (existing.gender == "U" && hint.gender != "U") hint.gender else existing.gender
                 val nextAge = if (existing.ageGroup == "adult" && hint.ageGroup != "adult") hint.ageGroup else existing.ageGroup
                 val nextPersona = existing.persona.ifBlank { hint.persona }
+                val nextLastSeen = if (chapterIndex >= 0) {
+                    maxOf(existing.lastSeenChapterIndex, chapterIndex)
+                } else {
+                    existing.lastSeenChapterIndex
+                }
                 val currentVoiceProfile = catalog.firstOrNull { it.voiceId == existing.voiceId }
                 val currentGenderMismatch = nextGender != "U" &&
                     currentVoiceProfile != null &&
@@ -382,7 +632,8 @@ class BreezeCastStore(
                 if (nextGender != existing.gender ||
                     nextAge != existing.ageGroup ||
                     nextPersona != existing.persona ||
-                    nextVoiceId != existing.voiceId
+                    nextVoiceId != existing.voiceId ||
+                    nextLastSeen != existing.lastSeenChapterIndex
                 ) {
                     entries[idx] = existing.copy(
                         gender = nextGender,
@@ -390,6 +641,7 @@ class BreezeCastStore(
                         persona = nextPersona,
                         voiceId = nextVoiceId,
                         voiceName = findVoiceName(nextVoiceId),
+                        lastSeenChapterIndex = nextLastSeen,
                     )
                     changed = true
                 }
@@ -413,6 +665,7 @@ class BreezeCastStore(
                         persona = hint.persona,
                         voiceId = voiceId,
                         voiceName = findVoiceName(voiceId),
+                        lastSeenChapterIndex = chapterIndex,
                     ),
                 )
                 changed = true
@@ -505,6 +758,8 @@ class BreezeCastStore(
     companion object {
         const val NARRATOR_SPEAKER = "旁白"
 
+        private const val CLOUD_PROFILE_ID = "cloud"
+
         private val INVALID_SPEAKERS = setOf(
             "旁白", "叙述", "叙述者", "作者", "未知", "匿名", "众人", "大家", "有人", "某人",
             "两人", "二人", "众人齐声", "他", "她", "它", "我", "你", "他们", "她们", "男人",
@@ -534,7 +789,10 @@ class BreezeCastStore(
         }
 
         val instance: BreezeCastStore by lazy {
-            BreezeCastStore { File(appCtx.filesDir, "breeze_cast") }
+            BreezeCastStore(
+                storeDirProvider = { File(appCtx.filesDir, "breeze_cast") },
+                profileProvider = { BreezeTtsConfig.backendMode.id },
+            )
         }
     }
 }

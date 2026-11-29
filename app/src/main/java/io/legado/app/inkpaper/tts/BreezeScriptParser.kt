@@ -15,6 +15,7 @@ data class DramaSpeechSegment(
 
 object BreezeScriptParser {
     const val MAX_BREEZE_TEXT_CHARS = 720
+    const val DEFAULT_LOCAL_MAX_CHARS = 150
 
     private val silentRegex = Regex("""^[\s\p{C}\p{P}\p{Z}]+$""")
     private val openQuoteMap = mapOf(
@@ -42,8 +43,8 @@ object BreezeScriptParser {
     )
 
     private val emotionCues = listOf(
-        EmotionCue(listOf("嗤笑", "冷笑", "嘲讽", "讥笑"), "语气带着一丝冷意与嘲讽，略显不屑。", "[轻笑]"),
-        EmotionCue(listOf("轻笑", "浅笑", "失笑", "微笑", "笑道"), "语气温和带笑，轻松自然。", "[轻笑]"),
+        EmotionCue(listOf("嗤笑", "冷笑", "嘲讽", "讥笑"), "语气带着一丝冷意与嘲讽，略显不屑。", "[笑]"),
+        EmotionCue(listOf("轻笑", "浅笑", "失笑", "微笑", "笑道"), "语气温和带笑，轻松自然。", "[笑]"),
         EmotionCue(listOf("叹了口气", "长叹", "轻叹", "叹息", "叹道", "幽幽一叹"), "语气低缓，略带无奈与叹息。", "[叹气]"),
         EmotionCue(listOf("怒道", "怒吼", "暴喝", "喝道", "咆哮", "咬牙"), "情绪激动愤怒，语气强硬有力。"),
         EmotionCue(listOf("低声", "轻声", "耳语", "呢喃", "喃喃"), "压低声音轻声诉说，节奏缓慢。"),
@@ -56,6 +57,7 @@ object BreezeScriptParser {
         mode: BreezeDramaMode,
         stylePreset: BreezeStylePreset,
         knownCharacters: Collection<String> = emptySet(),
+        maxCharsPerSegment: Int = MAX_BREEZE_TEXT_CHARS,
     ): List<List<DramaSpeechSegment>> {
         var quoteIndex = 0
         return paragraphs.mapIndexed { pIndex, raw ->
@@ -66,8 +68,12 @@ object BreezeScriptParser {
                 stylePreset = stylePreset,
                 knownCharacters = knownCharacters,
                 startingQuoteIndex = quoteIndex,
+                maxCharsPerSegment = maxCharsPerSegment,
             )
-            quoteIndex += segments.count { it.isDialogue && it.quoteGlobalIndex >= 0 }
+            quoteIndex += segments
+                .filter { it.isDialogue && it.quoteGlobalIndex >= 0 }
+                .distinctBy { it.quoteGlobalIndex }
+                .size
             segments
         }
     }
@@ -79,6 +85,7 @@ object BreezeScriptParser {
         stylePreset: BreezeStylePreset,
         knownCharacters: Collection<String> = emptySet(),
         startingQuoteIndex: Int = 0,
+        maxCharsPerSegment: Int = MAX_BREEZE_TEXT_CHARS,
     ): List<DramaSpeechSegment> {
         if (rawText.isBlank() || silentRegex.matches(rawText)) return emptyList()
 
@@ -93,6 +100,7 @@ object BreezeScriptParser {
                 genderHint = "U",
                 ageHint = "adult",
                 emotionInstruction = stylePreset.instruction,
+                maxCharsPerSegment = maxCharsPerSegment,
             )
         }
 
@@ -108,6 +116,7 @@ object BreezeScriptParser {
                 genderHint = "U",
                 ageHint = "adult",
                 emotionInstruction = stylePreset.instruction,
+                maxCharsPerSegment = maxCharsPerSegment,
             )
         }
 
@@ -128,6 +137,7 @@ object BreezeScriptParser {
                     genderHint = "U",
                     ageHint = "adult",
                     emotionInstruction = stylePreset.instruction,
+                    maxCharsPerSegment = maxCharsPerSegment,
                 )
             }
 
@@ -151,25 +161,60 @@ object BreezeScriptParser {
                         knownCharacters = knownCharacters,
                     )
                     val cue = inferEmotionCue(contextWindow)
-                    val spokenText = if (cue != null && cue.vocalTag.isNotEmpty() && !innerText.contains(cue.vocalTag)) {
-                        "${cue.vocalTag} $innerText"
-                    } else {
-                        innerText
-                    }
+                    val vocalTag = cue?.vocalTag.orEmpty()
                     val chunks = splitOversizedSegment(
                         paragraphIndex = paragraphIndex,
                         quoteGlobalIndex = nextQuoteIndex,
-                        charOffsetInParagraph = span.openIndex,
-                        rawSpan = spokenText,
+                        charOffsetInParagraph = innerStart,
+                        rawSpan = innerText,
                         isDialogue = true,
                         speaker = speaker,
                         genderHint = gender,
                         ageHint = age,
                         emotionInstruction = cue?.instruction.orEmpty(),
-                        overrideCharLength = (span.closeIndex + 1 - span.openIndex),
+                        overrideCharLength = null,
+                        maxCharsPerSegment = maxCharsPerSegment,
                     )
                     if (chunks.isNotEmpty()) {
-                        result += chunks
+                        result += if (chunks.size == 1) {
+                            val only = chunks[0]
+                            val spokenText = if (vocalTag.isNotEmpty() && !only.text.contains(vocalTag)) {
+                                "$vocalTag ${only.text}"
+                            } else {
+                                only.text
+                            }
+                            listOf(
+                                only.copy(
+                                    charOffsetInParagraph = span.openIndex,
+                                    charLength = span.closeIndex + 1 - span.openIndex,
+                                    text = spokenText,
+                                ),
+                            )
+                        } else {
+                            val lastIndex = chunks.lastIndex
+                            chunks.mapIndexed { index, chunk ->
+                                when (index) {
+                                    0 -> {
+                                        val spokenText = if (vocalTag.isNotEmpty() && !chunk.text.contains(vocalTag)) {
+                                            "$vocalTag ${chunk.text}"
+                                        } else {
+                                            chunk.text
+                                        }
+                                        chunk.copy(
+                                            charOffsetInParagraph = span.openIndex,
+                                            charLength = (chunk.charOffsetInParagraph + chunk.charLength) - span.openIndex,
+                                            text = spokenText,
+                                        )
+                                    }
+
+                                    lastIndex -> chunk.copy(
+                                        charLength = (span.closeIndex + 1) - chunk.charOffsetInParagraph,
+                                    )
+
+                                    else -> chunk
+                                }
+                            }
+                        }
                         nextQuoteIndex++
                     }
                 }
@@ -189,6 +234,7 @@ object BreezeScriptParser {
                 genderHint = "U",
                 ageHint = "adult",
                 emotionInstruction = stylePreset.instruction,
+                maxCharsPerSegment = maxCharsPerSegment,
             )
         }
 
@@ -269,9 +315,11 @@ object BreezeScriptParser {
         ageHint: String,
         emotionInstruction: String,
         overrideCharLength: Int? = null,
+        maxCharsPerSegment: Int = MAX_BREEZE_TEXT_CHARS,
     ): List<DramaSpeechSegment> {
         if (rawSpan.isBlank() || silentRegex.matches(rawSpan)) return emptyList()
-        if (rawSpan.length <= MAX_BREEZE_TEXT_CHARS) {
+        val limit = maxCharsPerSegment.coerceAtLeast(20)
+        if (rawSpan.length <= limit) {
             return listOf(
                 DramaSpeechSegment(
                     paragraphIndex = paragraphIndex,
@@ -291,7 +339,7 @@ object BreezeScriptParser {
         val chunks = ArrayList<DramaSpeechSegment>()
         var start = 0
         while (start < rawSpan.length) {
-            var end = (start + MAX_BREEZE_TEXT_CHARS).coerceAtMost(rawSpan.length)
+            var end = (start + limit).coerceAtMost(rawSpan.length)
             if (end < rawSpan.length) {
                 if (Character.isHighSurrogate(rawSpan[end - 1])) end--
                 val sentenceBreak = (end - 1 downTo start).firstOrNull {
@@ -305,22 +353,28 @@ object BreezeScriptParser {
                     end = chosen + 1
                 }
             }
-            val chunkText = rawSpan.substring(start, end).trim()
-            if (chunkText.isNotEmpty() && !silentRegex.matches(chunkText)) {
-                chunks.add(
-                    DramaSpeechSegment(
-                        paragraphIndex = paragraphIndex,
-                        quoteGlobalIndex = quoteGlobalIndex,
-                        charOffsetInParagraph = charOffsetInParagraph + if (overrideCharLength != null) 0 else start,
-                        charLength = overrideCharLength ?: (end - start),
-                        text = chunkText,
-                        isDialogue = isDialogue,
-                        speaker = speaker,
-                        genderHint = genderHint,
-                        ageHint = ageHint,
-                        emotionInstruction = emotionInstruction,
-                    ),
-                )
+            var trimmedStart = start
+            var trimmedEnd = end
+            while (trimmedStart < trimmedEnd && rawSpan[trimmedStart].isWhitespace()) trimmedStart++
+            while (trimmedEnd > trimmedStart && rawSpan[trimmedEnd - 1].isWhitespace()) trimmedEnd--
+            if (trimmedEnd > trimmedStart) {
+                val chunkText = rawSpan.substring(trimmedStart, trimmedEnd)
+                if (chunkText.isNotEmpty() && !silentRegex.matches(chunkText)) {
+                    chunks.add(
+                        DramaSpeechSegment(
+                            paragraphIndex = paragraphIndex,
+                            quoteGlobalIndex = quoteGlobalIndex,
+                            charOffsetInParagraph = charOffsetInParagraph + trimmedStart,
+                            charLength = trimmedEnd - trimmedStart,
+                            text = chunkText,
+                            isDialogue = isDialogue,
+                            speaker = speaker,
+                            genderHint = genderHint,
+                            ageHint = ageHint,
+                            emotionInstruction = emotionInstruction,
+                        ),
+                    )
+                }
             }
             start = end
         }

@@ -64,6 +64,7 @@ import io.legado.app.inkpaper.tts.BreezeTtsConfig
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
 import io.legado.app.service.BaseReadAloudService
+import io.legado.app.service.BreezeReadAloudService
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -81,6 +82,7 @@ fun InkReadAloudSheet(
     val context = LocalContext.current
 
     val breezeStatus by BreezePlaybackTracker.status.collectAsStateWithLifecycle()
+    val isRegenerating by BreezeReadAloudService.isRegeneratingSegment.collectAsStateWithLifecycle()
     val configVersion by BreezeTtsConfig.configVersion.collectAsStateWithLifecycle()
 
     var isPlaying by remember { mutableStateOf(BaseReadAloudService.isPlay()) }
@@ -149,6 +151,9 @@ fun InkReadAloudSheet(
                     }
                     if (isBreezeEngine && (breezeStatus.speaker.isNotBlank() || breezeStatus.errorMessage != null)) {
                         val badgeText = breezeStatus.errorMessage ?: buildString {
+                            if (breezeStatus.directorBadge.isNotBlank()) {
+                                append("[").append(breezeStatus.directorBadge).append("] ")
+                            }
                             append(breezeStatus.speaker)
                             if (breezeStatus.voiceName.isNotBlank()) {
                                 append(" · ").append(breezeStatus.voiceName)
@@ -271,6 +276,27 @@ fun InkReadAloudSheet(
                         contentDescription = "下一章",
                         tint = colors.inkSecondary,
                         modifier = Modifier.size(24.dp),
+                    )
+                }
+            }
+
+            if (isBreezeEngine &&
+                breezeStatus.isOfflinePack &&
+                BreezeTtsConfig.studioBaseUrl.isNotBlank() &&
+                breezeStatus.segmentId.isNotBlank()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    InkFilterChip(
+                        text = if (isRegenerating) "重生成中..." else "重生成当前句",
+                        selected = isRegenerating,
+                        onClick = {
+                            if (!isRegenerating) {
+                                BreezeReadAloudService.regenCurrentSegment(context)
+                            }
+                        },
                     )
                 }
             }
@@ -413,10 +439,12 @@ fun InkReadAloudSheet(
 
             val currentBook = ReadBook.book
             InkCardGroup {
-                val breezeSubtitle = if (BreezeTtsConfig.hasApiKey()) {
-                    "${BreezeTtsConfig.dramaMode.label} · ${BreezeTtsConfig.stylePreset.label}"
-                } else {
-                    "配置 API Key 与多角色声优"
+                val breezeSubtitle = when {
+                    BreezeTtsConfig.isLocalStudioMode() ->
+                        "本地 Studio · ${BreezeTtsConfig.dramaMode.label} · ${BreezeTtsConfig.stylePreset.label}"
+                    BreezeTtsConfig.hasApiKey() ->
+                        "${BreezeTtsConfig.dramaMode.label} · ${BreezeTtsConfig.stylePreset.label}"
+                    else -> "配置 API Key 与多角色声优"
                 }
                 InkListRow(
                     title = "Breeze TTS 2 有声剧工作室",

@@ -5,6 +5,22 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import splitties.init.appCtx
+import java.net.URI
+
+enum class BreezeBackendMode(
+    val id: String,
+    val label: String,
+    val subtitle: String,
+) {
+    CLOUD("cloud", "云端 Breeze", "官方云端 API，需填写 API Key"),
+    LOCAL_STUDIO("local_studio", "本地 Studio", "连接电脑局域网 Breeze Studio，免云端 Key");
+
+    companion object {
+        fun fromId(id: String?): BreezeBackendMode {
+            return entries.firstOrNull { it.id == id } ?: CLOUD
+        }
+    }
+}
 
 enum class BreezeDramaMode(
     val id: String,
@@ -69,6 +85,11 @@ data class BreezeLiveStatus(
     val voiceName: String = "",
     val directorBadge: String = "",
     val errorMessage: String? = null,
+    val bookHash: String = "",
+    val contentDigest: String = "",
+    val segmentId: String = "",
+    val currentText: String = "",
+    val isOfflinePack: Boolean = false,
 )
 
 object BreezePlaybackTracker {
@@ -95,7 +116,12 @@ object BreezeTtsConfig {
     const val DEFAULT_MODEL_ID = "breeze-tts-2"
     const val DEFAULT_LLM_BASE_URL = "https://api.deepseek.com/v1"
     const val DEFAULT_LLM_MODEL = "deepseek-chat"
+    const val DEFAULT_STUDIO_BASE_URL = "http://127.0.0.1:8081"
+    const val DEFAULT_LOCAL_MAX_SEGMENT_CHARS = 150
 
+    private const val KEY_BACKEND_MODE = "breeze_tts_backend_mode"
+    private const val KEY_STUDIO_BASE_URL = "breeze_tts_studio_base_url"
+    private const val KEY_STUDIO_TOKEN = "breeze_tts_studio_token"
     private const val KEY_API_KEY = "breeze_tts_api_key"
     private const val KEY_BASE_URL = "breeze_tts_base_url"
     private const val KEY_MODEL_ID = "breeze_tts_model_id"
@@ -110,6 +136,7 @@ object BreezeTtsConfig {
     private const val KEY_LLM_API_KEY = "breeze_tts_llm_api_key"
     private const val KEY_LLM_MODEL = "breeze_tts_llm_model"
     private const val KEY_AUTO_FALLBACK = "breeze_tts_auto_fallback"
+    private const val KEY_PREFER_CHAPTER_PACK = "breeze_tts_prefer_chapter_pack"
 
     private val prefs by lazy { appCtx.defaultSharedPreferences }
     private val _configVersion = MutableStateFlow(0)
@@ -132,6 +159,27 @@ object BreezeTtsConfig {
         set(value) {
             val normalized = value.trim().ifEmpty { DEFAULT_BASE_URL }
             prefs.edit().putString(KEY_BASE_URL, normalized).apply()
+            bump()
+        }
+
+    var backendMode: BreezeBackendMode
+        get() = BreezeBackendMode.fromId(prefs.getString(KEY_BACKEND_MODE, BreezeBackendMode.CLOUD.id))
+        set(value) {
+            prefs.edit().putString(KEY_BACKEND_MODE, value.id).apply()
+            bump()
+        }
+
+    var studioBaseUrl: String
+        get() = prefs.getString(KEY_STUDIO_BASE_URL, "")?.trim().orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_STUDIO_BASE_URL, value.trim()).apply()
+            bump()
+        }
+
+    var studioToken: String
+        get() = prefs.getString(KEY_STUDIO_TOKEN, "")?.trim().orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_STUDIO_TOKEN, value.trim()).apply()
             bump()
         }
 
@@ -225,7 +273,72 @@ object BreezeTtsConfig {
             bump()
         }
 
+    var preferChapterPack: Boolean
+        get() = prefs.getBoolean(KEY_PREFER_CHAPTER_PACK, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_PREFER_CHAPTER_PACK, value).apply()
+            bump()
+        }
+
     fun hasApiKey(): Boolean = apiKey.isNotBlank()
 
     fun hasLlmConfig(): Boolean = llmApiKey.isNotBlank() && llmBaseUrl.isNotBlank() && llmModel.isNotBlank()
+
+    fun isLocalStudioMode(): Boolean = backendMode == BreezeBackendMode.LOCAL_STUDIO
+
+    fun effectiveApiBaseUrl(): String {
+        if (isLocalStudioMode() && studioBaseUrl.isNotBlank()) {
+            val normalized = studioBaseUrl.trimEnd('/')
+            return if (normalized.endsWith("/v1")) normalized else "$normalized/v1"
+        }
+        return baseUrl
+    }
+
+    fun effectiveMaxSegmentChars(): Int {
+        return if (isLocalStudioMode() || isLanHttpUrl(baseUrl)) {
+            DEFAULT_LOCAL_MAX_SEGMENT_CHARS
+        } else {
+            BreezeScriptParser.MAX_BREEZE_TEXT_CHARS
+        }
+    }
+
+    fun canStartPlayback(hasOfflinePack: Boolean = false): Boolean {
+        return hasOfflinePack ||
+            hasApiKey() ||
+            (isLocalStudioMode() && studioBaseUrl.isNotBlank()) ||
+            isLanHttpUrl(baseUrl)
+    }
+
+    /**
+     * Pure JVM implementation (no Android `android.net.Uri`) so unit tests can exercise it directly.
+     * Returns true only for plain HTTP URLs pointing at localhost / loopback / private LAN / Tailscale hosts.
+     */
+    fun isLanHttpUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return false
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("http", ignoreCase = true)) return false
+        val rawHost = uri.host?.trim().orEmpty()
+        if (rawHost.isEmpty()) return false
+        val host = rawHost.lowercase().removePrefix("[").removeSuffix("]")
+        if (host == "localhost" || host == "::1") return true
+        return isPrivateIpv4(host)
+    }
+
+    private fun isPrivateIpv4(host: String): Boolean {
+        val octets = host.split('.')
+        if (octets.size != 4) return false
+        val parts = octets.map { it.toIntOrNull() ?: return false }
+        if (parts.any { it !in 0..255 }) return false
+        val first = parts[0]
+        val second = parts[1]
+        return when {
+            first == 127 -> true
+            first == 10 -> true
+            first == 192 && second == 168 -> true
+            first == 172 && second in 16..31 -> true
+            first == 100 && second in 64..127 -> true
+            else -> false
+        }
+    }
 }

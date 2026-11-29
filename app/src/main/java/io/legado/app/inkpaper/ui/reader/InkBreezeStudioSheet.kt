@@ -26,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.CleaningServices
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Refresh
@@ -38,6 +39,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -66,6 +68,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
+import com.google.gson.JsonParser
 import io.legado.app.help.config.AppConfig
 import io.legado.app.inkpaper.design.InkCardGroup
 import io.legado.app.inkpaper.design.InkEmptyState
@@ -76,18 +79,28 @@ import io.legado.app.inkpaper.design.InkSwitch
 import io.legado.app.inkpaper.design.InkTheme
 import io.legado.app.inkpaper.tts.BreezeAiDirector
 import io.legado.app.inkpaper.tts.BreezeApiClient
+import io.legado.app.inkpaper.tts.BatchPushProgress
 import io.legado.app.inkpaper.tts.BreezeAudioCache
+import io.legado.app.inkpaper.tts.BreezeBackendMode
 import io.legado.app.inkpaper.tts.BreezeCastStore
+import io.legado.app.inkpaper.tts.BreezeChapterPackStore
+import io.legado.app.inkpaper.tts.BreezeContentDigest
 import io.legado.app.inkpaper.tts.BreezeDramaMode
+import io.legado.app.inkpaper.tts.BreezePackManager
+import io.legado.app.inkpaper.tts.BreezeStudioClient
 import io.legado.app.inkpaper.tts.BreezeStylePreset
 import io.legado.app.inkpaper.tts.BreezeTtsConfig
 import io.legado.app.inkpaper.tts.BreezeVoiceProfile
 import io.legado.app.inkpaper.tts.CharacterCastEntry
+import io.legado.app.inkpaper.tts.StudioChapterSubmitPayload
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
 import io.legado.app.service.generateSilentWavBytes
 import io.legado.app.utils.toastOnUi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -97,6 +110,34 @@ private enum class VoiceSlotTarget(val title: String) {
     MALE("默认男声"),
     FEMALE("默认女声"),
     ELDER("老者音色"),
+}
+
+private fun formatPackSize(bytes: Long): String {
+    return if (bytes < 1024L * 1024L) {
+        String.format(Locale.getDefault(), "%.0f KB", bytes / 1024.0)
+    } else {
+        String.format(Locale.getDefault(), "%.1f MB", bytes / (1024.0 * 1024.0))
+    }
+}
+
+/** Summarise the raw `/health` JSON from Breeze Studio for the one-tap probe. */
+private fun parseStudioHealthSummary(json: String): String {
+    val root = JsonParser.parseString(json).asJsonObject
+    val provider = runCatching { root.get("provider")?.asString }.getOrNull().orEmpty()
+    val voiceCount = runCatching { root.get("voice_count")?.asInt }.getOrNull() ?: 0
+    val studio = runCatching { root.getAsJsonObject("studio") }.getOrNull()
+    val ready = studio?.let { runCatching { it.get("ready")?.asInt }.getOrNull() } ?: 0
+    val total = studio?.let { runCatching { it.get("total")?.asInt }.getOrNull() } ?: 0
+    val upstream = runCatching {
+        root.getAsJsonObject("upstream")?.get("status")?.asString
+    }.getOrNull().orEmpty()
+    return buildString {
+        append("已连通")
+        if (provider.isNotBlank()) append(" · provider=").append(provider)
+        append(" · 音色 ").append(voiceCount).append(" 个")
+        append(" · 章节包 ").append(ready).append("/").append(total).append(" 就绪")
+        if (upstream.isNotBlank()) append(" · upstream=").append(upstream)
+    }
 }
 
 private class VoicePreviewPlayer(private val context: Context) {
@@ -124,12 +165,13 @@ private class VoicePreviewPlayer(private val context: Context) {
         }
         val key = BreezeAudioCache.instance.cacheKey(BreezeTtsConfig.modelId, voiceId, instructions, sampleText)
         val file = BreezeAudioCache.instance.getReusableFile(key) ?: withContext(Dispatchers.IO) {
-            BreezeApiClient.streamSpeech(
+            val audioStream = BreezeApiClient.streamSpeechWithFormat(
                 voiceId = voiceId,
                 text = sampleText,
                 instruction = instructions,
-            ).use { input ->
-                BreezeAudioCache.instance.writeStream(key, input) {}
+            )
+            audioStream.stream.use { input ->
+                BreezeAudioCache.instance.writeStream(key, audioStream.extension, input) {}
             }
         }
         withContext(Dispatchers.Main) {
@@ -153,7 +195,7 @@ private class VoicePreviewPlayer(private val context: Context) {
 
         val lines = listOf(
             Triple(nId, "夜风微凉，林凡嗤笑一声：", BreezeTtsConfig.stylePreset.instruction),
-            Triple(mId, "[轻笑] 就凭你们几个，也想拦我？", "冷淡嘲讽，带着一丝不屑"),
+            Triple(mId, "[笑] 就凭你们几个，也想拦我？", "冷淡嘲讽，带着一丝不屑"),
             Triple(fId, "[叹气] 算了，别把事情闹大。", "温柔低声劝解，略带无奈"),
         )
         val pauseFile = withContext(Dispatchers.IO) {
@@ -164,8 +206,9 @@ private class VoicePreviewPlayer(private val context: Context) {
             val (vid, text, inst) = spec
             val key = BreezeAudioCache.instance.cacheKey(BreezeTtsConfig.modelId, vid, inst, text)
             val file = BreezeAudioCache.instance.getReusableFile(key) ?: withContext(Dispatchers.IO) {
-                BreezeApiClient.streamSpeech(voiceId = vid, text = text, instruction = inst).use { input ->
-                    BreezeAudioCache.instance.writeStream(key, input) {}
+                val audioStream = BreezeApiClient.streamSpeechWithFormat(voiceId = vid, text = text, instruction = inst)
+                audioStream.stream.use { input ->
+                    BreezeAudioCache.instance.writeStream(key, audioStream.extension, input) {}
                 }
             }
             mediaItems.add(MediaItem.fromUri(Uri.fromFile(file)))
@@ -211,6 +254,12 @@ fun InkBreezeConfigSheet(
     var apiKey by remember { mutableStateOf(BreezeTtsConfig.apiKey) }
     var showApiKey by remember { mutableStateOf(false) }
     var baseUrl by remember { mutableStateOf(BreezeTtsConfig.baseUrl) }
+    var backendMode by remember(configVersion) { mutableStateOf(BreezeTtsConfig.backendMode) }
+    var studioBaseUrl by remember { mutableStateOf(BreezeTtsConfig.studioBaseUrl) }
+    var studioToken by remember { mutableStateOf(BreezeTtsConfig.studioToken) }
+    var showStudioToken by remember { mutableStateOf(false) }
+    var isProbingStudio by remember { mutableStateOf(false) }
+    var studioHealthSummary by remember { mutableStateOf("") }
     var dramaMode by remember(configVersion) { mutableStateOf(BreezeTtsConfig.dramaMode) }
     var stylePreset by remember(configVersion) { mutableStateOf(BreezeTtsConfig.stylePreset) }
     var autoFallback by remember(configVersion) { mutableStateOf(BreezeTtsConfig.autoFallbackOnCreditExhausted) }
@@ -228,6 +277,61 @@ fun InkBreezeConfigSheet(
     var pickingSlot by remember { mutableStateOf<VoiceSlotTarget?>(null) }
     var cacheRefreshTick by remember { mutableIntStateOf(0) }
     val cacheStats = remember(cacheRefreshTick) { BreezeAudioCache.instance.stats() }
+
+    var packRefreshTick by remember { mutableIntStateOf(0) }
+    var preferChapterPack by remember(configVersion) { mutableStateOf(BreezeTtsConfig.preferChapterPack) }
+    var packBusy by remember { mutableStateOf(false) }
+    var packJobState by remember { mutableStateOf("") }
+    var batchPushJob by remember { mutableStateOf<Job?>(null) }
+    var batchProgress by remember { mutableStateOf<BatchPushProgress?>(null) }
+    var isSyncingPacks by remember { mutableStateOf(false) }
+    val packBook = ReadBook.book
+    val packBookHash = remember(packBook?.bookUrl) {
+        packBook?.bookUrl?.takeIf { it.isNotBlank() }
+            ?.let { BreezeContentDigest.bookHash(it) }
+            .orEmpty()
+    }
+    val packStats = remember(packBookHash, packRefreshTick) {
+        BreezeChapterPackStore.instance.bookStats(packBookHash)
+    }
+    val allBookStats = remember(packRefreshTick) {
+        BreezeChapterPackStore.instance.listAllBookStats()
+    }
+    DisposableEffect(Unit) {
+        onDispose { batchPushJob?.cancel() }
+    }
+    val launchBatchPush: (Int) -> Unit = { count ->
+        val book = ReadBook.book
+        if (book == null) {
+            context.toastOnUi("请先打开一本书")
+        } else if (!packBusy && !isSyncingPacks && batchPushJob == null) {
+            val startChapterIndex = ReadBook.durChapterIndex
+            batchProgress = null
+            packJobState = "准备推送…"
+            batchPushJob = scope.launch {
+                try {
+                    val res = BreezePackManager.pushUpcomingChapters(
+                        book = book,
+                        startChapterIndex = startChapterIndex,
+                        count = count,
+                        onProgress = { batchProgress = it },
+                    )
+                    packJobState = "推送完成：提交 ${res.submittedCount} 章，跳过 ${res.skippedCount} 章"
+                    context.toastOnUi(packJobState)
+                } catch (e: CancellationException) {
+                    packJobState = "已取消批量推送"
+                    throw e
+                } catch (e: Throwable) {
+                    packJobState = e.localizedMessage ?: "批量推送失败"
+                    context.toastOnUi(packJobState)
+                } finally {
+                    batchPushJob = null
+                    batchProgress = null
+                    packRefreshTick++
+                }
+            }
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -291,27 +395,112 @@ fun InkBreezeConfigSheet(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("1. Breeze 密钥与一键配置", color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    OutlinedTextField(
-                        value = apiKey,
-                        onValueChange = {
-                            apiKey = it
-                            BreezeTtsConfig.apiKey = it
+                    Text("1. Breeze 服务与一键配置", color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    val backendModes = BreezeBackendMode.entries
+                    InkSegmentedControl(
+                        options = backendModes.map { it.label },
+                        selectedIndex = backendModes.indexOf(backendMode).coerceAtLeast(0),
+                        onSelect = { idx ->
+                            val picked = backendModes[idx]
+                            backendMode = picked
+                            BreezeTtsConfig.backendMode = picked
                         },
-                        label = { Text("Breeze API Key (xi-api-key)") },
-                        placeholder = { Text("brz_...") },
-                        singleLine = true,
-                        visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            IconButton(onClick = { showApiKey = !showApiKey }) {
-                                Icon(
-                                    imageVector = if (showApiKey) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                                    contentDescription = null,
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
                     )
+                    Text(text = backendMode.subtitle, color = colors.inkSecondary, fontSize = 12.sp)
+                    if (backendMode == BreezeBackendMode.LOCAL_STUDIO) {
+                        OutlinedTextField(
+                            value = studioBaseUrl,
+                            onValueChange = {
+                                studioBaseUrl = it
+                                BreezeTtsConfig.studioBaseUrl = it
+                            },
+                            label = { Text("本地 Studio 地址") },
+                            placeholder = { Text("http://192.168.1.10:8081") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = studioToken,
+                            onValueChange = {
+                                studioToken = it
+                                BreezeTtsConfig.studioToken = it
+                            },
+                            label = { Text("访问令牌（留空免鉴权）") },
+                            singleLine = true,
+                            visualTransformation = if (showStudioToken) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { showStudioToken = !showStudioToken }) {
+                                    Icon(
+                                        imageVector = if (showStudioToken) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                        contentDescription = null,
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                if (isProbingStudio) return@OutlinedButton
+                                isProbingStudio = true
+                                studioHealthSummary = "探活中…"
+                                scope.launch {
+                                    val res = BreezeStudioClient.checkHealth(studioBaseUrl, studioToken)
+                                    isProbingStudio = false
+                                    res.onSuccess { body ->
+                                        val summary = runCatching { parseStudioHealthSummary(body) }
+                                            .getOrElse { "已连通（健康信息解析失败）" }
+                                        studioHealthSummary = summary
+                                        context.toastOnUi(summary)
+                                    }.onFailure { err ->
+                                        studioHealthSummary =
+                                            "探活失败：${err.localizedMessage ?: "无法连接本地 Studio"}"
+                                        context.toastOnUi(studioHealthSummary)
+                                    }
+                                }
+                            },
+                            enabled = !isProbingStudio,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(0.5.dp, colors.line),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.ink),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (isProbingStudio) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(6.dp))
+                            }
+                            Text(if (isProbingStudio) "探活中…" else "探活本地 Studio")
+                        }
+                        if (studioHealthSummary.isNotBlank()) {
+                            Text(
+                                text = studioHealthSummary,
+                                color = colors.inkSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = apiKey,
+                            onValueChange = {
+                                apiKey = it
+                                BreezeTtsConfig.apiKey = it
+                            },
+                            label = { Text("Breeze API Key (xi-api-key)") },
+                            placeholder = { Text("brz_...") },
+                            singleLine = true,
+                            visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { showApiKey = !showApiKey }) {
+                                    Icon(
+                                        imageVector = if (showApiKey) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                        contentDescription = null,
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                     Button(
                         onClick = {
                             if (isSyncing) return@Button
@@ -321,7 +510,10 @@ fun InkBreezeConfigSheet(
                             breezeEnabled = true
                             ReadAloud.upReadAloudClass()
                             scope.launch {
-                                val res = BreezeApiClient.syncVoices(apiKey = apiKey, baseUrl = baseUrl)
+                                val res = BreezeApiClient.syncVoices(
+                                    apiKey = if (backendMode == BreezeBackendMode.LOCAL_STUDIO) "" else apiKey,
+                                    baseUrl = BreezeTtsConfig.effectiveApiBaseUrl(),
+                                )
                                 isSyncing = false
                                 res.onSuccess { list ->
                                     voices = list
@@ -351,6 +543,382 @@ fun InkBreezeConfigSheet(
                             Spacer(modifier = Modifier.width(6.dp))
                         }
                         Text(if (voices.isEmpty()) "一键启用并拉取中文音色" else "重新同步中文音色（已就绪 ${voices.size} 个）")
+                    }
+                }
+            }
+
+            if (backendMode == BreezeBackendMode.LOCAL_STUDIO) {
+                InkCardGroup {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "离线章节预制",
+                                    color = colors.ink,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = when {
+                                        packBookHash.isBlank() -> "打开一本书后可预制当前章"
+                                        packStats.chapterCount > 0 ->
+                                            "本书已缓存 ${packStats.chapterCount} 章 · ${formatPackSize(packStats.totalBytes)}"
+                                        else -> "尚未缓存离线章节包"
+                                    },
+                                    color = colors.inkSecondary,
+                                    fontSize = 11.5.sp,
+                                )
+                            }
+                            if (packStats.chapterCount > 0) {
+                                Text(
+                                    text = "可离线",
+                                    color = colors.ink,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(colors.line)
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+
+                        if (allBookStats.isNotEmpty()) {
+                            Text(
+                                text = "全书库共 ${allBookStats.size} 本 · " +
+                                    formatPackSize(allBookStats.sumOf { it.totalBytes }),
+                                color = colors.inkSecondary,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("优先播放离线预制包", color = colors.ink, fontSize = 13.sp)
+                                Text(
+                                    text = "命中缓存后断网秒播，不再请求云端",
+                                    color = colors.inkSecondary,
+                                    fontSize = 11.5.sp,
+                                )
+                            }
+                            InkSwitch(
+                                checked = preferChapterPack,
+                                onCheckedChange = {
+                                    preferChapterPack = it
+                                    BreezeTtsConfig.preferChapterPack = it
+                                },
+                            )
+                        }
+
+                        if (packJobState.isNotBlank()) {
+                            Text(
+                                text = packJobState,
+                                color = colors.inkSecondary,
+                                fontSize = 11.5.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        val progress = batchProgress
+                        if (progress != null) {
+                            LinearProgressIndicator(
+                                progress = {
+                                    (progress.current.toFloat() / progress.total.coerceAtLeast(1))
+                                        .coerceIn(0f, 1f)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "推送中 ${progress.current}/${progress.total}" +
+                                        "（提交 ${progress.submitted} / 跳过 ${progress.skipped}）" +
+                                        "· ${progress.currentTitle}",
+                                    color = colors.inkSecondary,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = { batchPushJob?.cancel() }) {
+                                    Text("取消", fontSize = 12.sp)
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    if (packBusy) return@Button
+                                    val book = ReadBook.book
+                                    val chapter = ReadBook.curTextChapter
+                                    if (book == null || chapter == null || packBookHash.isBlank()) {
+                                        context.toastOnUi("请先打开一本书并加载章节")
+                                        return@Button
+                                    }
+                                    val paragraphs = chapter.getNeedReadAloud(0, false, 0)
+                                        .split("\n")
+                                        .filter { it.isNotEmpty() }
+                                    if (paragraphs.isEmpty()) {
+                                        context.toastOnUi("当前章没有可朗读内容")
+                                        return@Button
+                                    }
+                                    val digestResult = BreezeContentDigest.computeContentDigest(
+                                        paragraphs = paragraphs,
+                                        chapterTitle = chapter.title.orEmpty(),
+                                    )
+                                    val digest = digestResult.contentDigest
+                                    packBusy = true
+                                    packJobState = "提交中…"
+                                    scope.launch {
+                                        try {
+                                            val payload = StudioChapterSubmitPayload(
+                                                chapterIndex = chapter.chapter.index,
+                                                chapterUrl = chapter.chapter.url,
+                                                title = chapter.title.orEmpty(),
+                                                paragraphs = paragraphs,
+                                                contentDigest = digest,
+                                                includesTitle = digestResult.includesTitle,
+                                                dramaMode = BreezeTtsConfig.dramaMode.id,
+                                                stylePreset = BreezeTtsConfig.stylePreset.id,
+                                            )
+                                            BreezeStudioClient.submitChapters(
+                                                bookUrl = book.bookUrl,
+                                                bookHash = packBookHash,
+                                                bookTitle = book.name,
+                                                cast = BreezeCastStore.instance.getBookCast(book.bookUrl),
+                                                chapters = listOf(payload),
+                                                defaultVoices = mapOf(
+                                                    "narrator" to BreezeTtsConfig.narratorVoiceId,
+                                                    "male" to BreezeTtsConfig.maleVoiceId,
+                                                    "female" to BreezeTtsConfig.femaleVoiceId,
+                                                    "elder" to BreezeTtsConfig.elderVoiceId,
+                                                ),
+                                            ).getOrThrow()
+
+                                            val deadline = System.currentTimeMillis() + 15 * 60 * 1000L
+                                            var done = false
+                                            while (!done && System.currentTimeMillis() < deadline) {
+                                                delay(1500L)
+                                                val status = BreezeStudioClient
+                                                    .getBookChaptersStatus(packBookHash)
+                                                    .getOrNull()
+                                                    ?.firstOrNull { it.contentDigest == digest }
+                                                if (status == null) {
+                                                    packJobState = "排队中"
+                                                    continue
+                                                }
+                                                when (status.status) {
+                                                    "ready" -> {
+                                                        packJobState = "下载中…"
+                                                        val knownVersion = BreezeChapterPackStore.instance
+                                                            .getLocalPackVersion(packBookHash, digest)
+                                                        val pack = BreezeStudioClient.downloadChapterPack(
+                                                            bookHash = packBookHash,
+                                                            contentDigest = digest,
+                                                            knownPackVersion = knownVersion,
+                                                        ).getOrThrow()
+                                                        if (pack != null || BreezeChapterPackStore.instance
+                                                                .hasValidPack(packBookHash, digest)
+                                                        ) {
+                                                            packJobState = "已就绪"
+                                                            context.toastOnUi("本章离线包已就绪，断网可秒播")
+                                                            done = true
+                                                        } else {
+                                                            packJobState = "下载失败"
+                                                            done = true
+                                                        }
+                                                    }
+                                                    "failed", "error" -> {
+                                                        packJobState = status.errorMessage
+                                                            .ifBlank { "合成失败" }
+                                                        done = true
+                                                    }
+                                                    "queued", "pending" -> packJobState = "排队中"
+                                                    "directing" -> packJobState = "导演分析中"
+                                                    "synthesizing" -> {
+                                                        val percent = (status.progress * 100f)
+                                                            .toInt()
+                                                            .coerceIn(0, 100)
+                                                        packJobState = "合成中 $percent%"
+                                                    }
+                                                    else -> packJobState =
+                                                        status.status.ifBlank { "合成中" }
+                                                }
+                                            }
+                                            if (!done && packJobState != "已就绪") {
+                                                packJobState = "等待超时，请稍后重试"
+                                            }
+                                        } catch (e: Throwable) {
+                                            packJobState = e.localizedMessage ?: "离线预制失败"
+                                            context.toastOnUi(packJobState)
+                                        } finally {
+                                            packBusy = false
+                                            packRefreshTick++
+                                        }
+                                    }
+                                },
+                                enabled = !packBusy && batchPushJob == null && !isSyncingPacks &&
+                                    packBookHash.isNotBlank(),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.ink,
+                                    contentColor = colors.inkOnSolid,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                if (packBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.inkOnSolid,
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                }
+                                Text(if (packBusy) "预制中…" else "预制当前章并同步")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    if (!packBusy && packBookHash.isNotBlank()) {
+                                        val deleted = BreezeChapterPackStore.instance
+                                            .deleteBookPacks(packBookHash)
+                                        packRefreshTick++
+                                        packJobState = ""
+                                        context.toastOnUi("已清理 $deleted 个离线章节包")
+                                    }
+                                },
+                                enabled = !packBusy && batchPushJob == null && !isSyncingPacks &&
+                                    packBookHash.isNotBlank() && packStats.chapterCount > 0,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("清理本书离线包")
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { launchBatchPush(10) },
+                                enabled = !packBusy && batchPushJob == null && !isSyncingPacks &&
+                                    packBook != null,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("推送后续 10 章")
+                            }
+                            OutlinedButton(
+                                onClick = { launchBatchPush(30) },
+                                enabled = !packBusy && batchPushJob == null && !isSyncingPacks &&
+                                    packBook != null,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("推送后续 30 章")
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                if (isSyncingPacks) return@OutlinedButton
+                                val book = ReadBook.book
+                                if (book == null || packBookHash.isBlank()) {
+                                    context.toastOnUi("请先打开一本书")
+                                    return@OutlinedButton
+                                }
+                                isSyncingPacks = true
+                                packJobState = "同步已就绪章节包中…"
+                                scope.launch {
+                                    val res = BreezePackManager.syncReadyPacksForBook(book.bookUrl)
+                                    isSyncingPacks = false
+                                    packRefreshTick++
+                                    res.onSuccess { syncResult ->
+                                        packJobState = "同步完成：新增/更新 ${syncResult.downloadedCount} 章，" +
+                                            "已是最新 ${syncResult.upToDateCount} 章"
+                                        context.toastOnUi(packJobState)
+                                    }.onFailure { err ->
+                                        packJobState = err.localizedMessage ?: "同步失败"
+                                        context.toastOnUi(packJobState)
+                                    }
+                                }
+                            },
+                            enabled = !packBusy && batchPushJob == null && !isSyncingPacks &&
+                                packBookHash.isNotBlank(),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(0.5.dp, colors.line),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.ink),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (isSyncingPacks) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(6.dp))
+                            }
+                            Text(if (isSyncingPacks) "同步中…" else "同步已就绪章节包")
+                        }
+
+                        if (allBookStats.isNotEmpty()) {
+                            allBookStats.forEach { stat ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (stat.bookHash == packBookHash) {
+                                                packBook?.name ?: stat.bookHash.take(8)
+                                            } else {
+                                                stat.bookHash.take(8)
+                                            },
+                                            color = colors.ink,
+                                            fontSize = 12.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "${stat.chapterCount} 章 · " +
+                                                formatPackSize(stat.totalBytes),
+                                            color = colors.inkSecondary,
+                                            fontSize = 11.sp,
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            BreezeChapterPackStore.instance
+                                                .deleteBookPacks(stat.bookHash)
+                                            if (stat.bookHash == packBookHash) packJobState = ""
+                                            packRefreshTick++
+                                        },
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.DeleteOutline,
+                                            contentDescription = "删除本书离线包",
+                                            tint = colors.inkSecondary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -448,7 +1016,7 @@ fun InkBreezeConfigSheet(
                 }
                 InkListRow(
                     title = if (isDemoPlaying) "正在合成三段多角色试听..." else "试听「旁白 + 男女对白」效果",
-                    subtitle = "立即用当前选定音色连播旁白、男声[轻笑]、女声[叹气]",
+                    subtitle = "立即用当前选定音色连播旁白、男声[笑]、女声[叹气]",
                     showDivider = false,
                     trailing = {
                         if (isDemoPlaying) {

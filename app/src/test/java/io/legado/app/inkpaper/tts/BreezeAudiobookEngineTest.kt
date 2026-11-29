@@ -35,7 +35,7 @@ class BreezeAudiobookEngineTest {
 
         assertTrue(segments[1].isDialogue)
         assertEquals("林凡", segments[1].speaker)
-        assertTrue(segments[1].text.startsWith("[轻笑] "))
+        assertTrue(segments[1].text.startsWith("[笑] "))
         assertTrue(segments[1].text.contains("就凭你们几个，也想拦我？"))
         assertEquals("“就凭你们几个，也想拦我？”", raw.substring(segments[1].charOffsetInParagraph, segments[1].charOffsetInParagraph + segments[1].charLength))
         assertTrue(segments[1].emotionInstruction.isNotBlank())
@@ -137,7 +137,7 @@ class BreezeAudiobookEngineTest {
         assertEquals("林凡", dialogues[0].speaker)
         assertEquals("警惕冷淡", dialogues[0].emotionInstruction)
         assertEquals("苏清雪", dialogues[1].speaker)
-        assertTrue(dialogues[1].text.startsWith("[轻笑] "))
+        assertTrue(dialogues[1].text.startsWith("[笑] "))
 
         val reqJson = BreezeApiClient.buildSpeechRequestJson("测试文本", "breeze-tts-2", "语气沉稳")
         assertTrue(reqJson.contains("\"speed\":1.0"))
@@ -220,5 +220,134 @@ class BreezeAudiobookEngineTest {
             BreezeTtsConfig.ENGINE_DISPLAY_NAME,
             resolveReadAloudEngineName(BreezeTtsConfig.ENGINE_ID, "系统默认") { null },
         )
+    }
+
+    @Test
+    fun `long dialogue splits under local 150 limit with exact non overlapping spans and single vocal tag`() {
+        val inner = "我一直以为这条路会很好走。".repeat(20)
+        val raw = "苏清雪笑道：“$inner”"
+        val segments = BreezeScriptParser.parseParagraph(
+            paragraphIndex = 0,
+            rawText = raw,
+            mode = BreezeDramaMode.LOCAL_MULTI_VOICE,
+            stylePreset = BreezeStylePreset.DEFAULT,
+            maxCharsPerSegment = BreezeScriptParser.DEFAULT_LOCAL_MAX_CHARS,
+        )
+        val dialogues = segments.filter { it.isDialogue }
+        assertEquals(1, dialogues.map { it.quoteGlobalIndex }.distinct().size)
+        assertTrue("long quote must be split into multiple chunks", dialogues.size >= 2)
+        assertTrue("first chunk carries the vocal tag", dialogues[0].text.startsWith("[笑] "))
+        dialogues.drop(1).forEach { assertFalse(it.text.contains("[笑]")) }
+
+        for (i in 1 until dialogues.size) {
+            val previous = dialogues[i - 1]
+            assertTrue(
+                "chunk $i must not overlap chunk ${i - 1}",
+                dialogues[i].charOffsetInParagraph >= previous.charOffsetInParagraph + previous.charLength,
+            )
+        }
+
+        val quoteStart = raw.indexOf('“')
+        val quoteEnd = raw.indexOf('”')
+        assertEquals(quoteStart, dialogues.first().charOffsetInParagraph)
+        assertEquals(quoteEnd + 1, dialogues.last().charOffsetInParagraph + dialogues.last().charLength)
+        val rebuilt = dialogues.joinToString("") {
+            raw.substring(it.charOffsetInParagraph, it.charOffsetInParagraph + it.charLength)
+        }
+        assertEquals(raw.substring(quoteStart, quoteEnd + 1), rebuilt)
+    }
+
+    @Test
+    fun `ai director attaches a vocal tag only to the first chunk of a split dialogue`() {
+        val inner = "这一路上我见过太多风浪，也听过太多谎言。".repeat(15)
+        val raw = "苏清雪低声道：“$inner”"
+        val base = BreezeScriptParser.parseChapter(
+            paragraphs = listOf(raw),
+            mode = BreezeDramaMode.AI_DIRECTOR,
+            stylePreset = BreezeStylePreset.DEFAULT,
+            maxCharsPerSegment = BreezeScriptParser.DEFAULT_LOCAL_MAX_CHARS,
+        )
+        val baseDialogues = base.first().filter { it.isDialogue }
+        assertTrue(baseDialogues.size >= 2)
+        assertFalse(baseDialogues.any { it.text.contains("[笑]") })
+
+        val attributions = mapOf(
+            0 to QuoteAttribution(q = 0, speaker = "苏清雪", gender = "F", age = "youth", vocal = "笑"),
+        )
+        val enriched = BreezeAiDirector.applyAttributions(base, attributions)
+            .first()
+            .filter { it.isDialogue }
+
+        assertEquals(baseDialogues.size, enriched.size)
+        assertTrue(enriched[0].text.startsWith("[笑] "))
+        enriched.drop(1).forEach { assertFalse(it.text.contains("[笑]")) }
+    }
+
+    @Test
+    fun `lan http urls run keyless while public cloud endpoints still require an api key`() {
+        val keyless = listOf(
+            "http://127.0.0.1:8081/v1",
+            "http://127.1.2.3:8081",
+            "http://localhost:8081",
+            "HTTP://LOCALHOST:8081",
+            "http://192.168.1.10:8081",
+            "http://10.0.2.2:8081",
+            "http://172.16.0.1:8081",
+            "http://172.31.255.255:8081",
+            "http://100.64.1.2:8081",
+            "http://100.127.255.1:8081",
+            "http://[::1]:8081",
+        )
+        keyless.forEach { url ->
+            assertTrue("$url should be a keyless LAN http url", BreezeTtsConfig.isLanHttpUrl(url))
+            assertFalse("$url should not require an api key", BreezeApiClient.requiresApiKey(url))
+        }
+
+        val secure = listOf(
+            "https://api.breeze.blue/v1",
+            "https://192.168.1.10:8081",
+            "http://example.com/v1",
+            "http://172.15.0.1:8081",
+            "http://172.32.0.1:8081",
+            "http://100.128.0.1:8081",
+            "http://1.1.1.1:8081",
+            "",
+        )
+        secure.forEach { url ->
+            assertFalse("$url should not be treated as LAN http", BreezeTtsConfig.isLanHttpUrl(url))
+            assertTrue("$url should require an api key", BreezeApiClient.requiresApiKey(url))
+        }
+    }
+
+    @Test
+    fun `audio cache keeps opus alongside mp3 counts both and trims both`() {
+        val cacheDir = tempFolder.newFolder("audio_cache_opus")
+        val cache = BreezeAudioCache { cacheDir }
+        val opusKey = cache.cacheKey("breeze-tts-2", "voc_local", "", "本地音")
+        val mp3Key = cache.cacheKey("breeze-tts-2", "voc_cloud", "", "云端音")
+
+        val opusFile = cache.writeStream(opusKey, "opus", ByteArrayInputStream(ByteArray(120) { 1 })) {}
+        opusFile.setLastModified(1000L)
+        val mp3File = cache.writeStream(mp3Key, "mp3", ByteArrayInputStream(ByteArray(120) { 2 })) {}
+        mp3File.setLastModified(2000L)
+
+        assertEquals("opus", opusFile.extension)
+        assertEquals("mp3", mp3File.extension)
+        assertEquals(2, cache.stats().first)
+        assertEquals(240L, cache.stats().second)
+        assertEquals(opusFile.absolutePath, cache.getReusableFile(opusKey)?.absolutePath)
+        assertEquals(mp3File.absolutePath, cache.getReusableFile(mp3Key)?.absolutePath)
+
+        // Same cache key: the opus artifact is preferred over the legacy mp3 artifact.
+        val dualKey = cache.cacheKey("breeze-tts-2", "voc_dual", "", "双语")
+        cache.fileForKey(dualKey, "mp3").writeBytes(ByteArray(50) { 3 })
+        cache.fileForKey(dualKey, ".OPUS").writeBytes(ByteArray(60) { 4 })
+        assertEquals("opus", cache.getReusableFile(dualKey)?.extension)
+        assertEquals(4, cache.stats().first)
+
+        cache.trimToMaxBytes(300L)
+        assertNull(cache.getReusableFile(opusKey))
+        assertTrue(cache.getReusableFile(mp3Key) != null)
+        assertTrue(cache.getReusableFile(dualKey) != null)
     }
 }

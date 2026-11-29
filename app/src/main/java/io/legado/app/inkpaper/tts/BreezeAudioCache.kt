@@ -38,11 +38,18 @@ class BreezeAudioCache(
 
     fun fileForKey(key: String): File = File(dir(), "$key.mp3")
 
+    fun fileForKey(key: String, extension: String): File {
+        val normalized = extension.lowercase().trimStart('.')
+        return File(dir(), "$key.$normalized")
+    }
+
     fun getReusableFile(key: String): File? {
-        val file = fileForKey(key)
-        if (file.isFile && file.length() > 0L) {
-            file.setLastModified(System.currentTimeMillis())
-            return file
+        for (extension in listOf("opus", "mp3")) {
+            val file = fileForKey(key, extension)
+            if (file.isFile && file.length() > 0L) {
+                file.setLastModified(System.currentTimeMillis())
+                return file
+            }
         }
         return null
     }
@@ -51,10 +58,17 @@ class BreezeAudioCache(
         key: String,
         input: InputStream,
         checkActive: () -> Unit,
+    ): File = writeStream(key, "mp3", input, checkActive)
+
+    fun writeStream(
+        key: String,
+        extension: String,
+        input: InputStream,
+        checkActive: () -> Unit,
     ): File {
         checkActive()
         getReusableFile(key)?.let { return it }
-        val destination = fileForKey(key).absoluteFile
+        val destination = fileForKey(key, extension).absoluteFile
         val folder = destination.parentFile ?: throw IOException("Cache file has no parent")
         if (!folder.isDirectory && !folder.mkdirs() && !folder.isDirectory) {
             throw IOException("Cannot create audio cache directory")
@@ -107,7 +121,7 @@ class BreezeAudioCache(
         val folder = cacheDirProvider()
         if (!folder.isDirectory) return
         val files = folder.listFiles()
-            ?.filter { it.isFile && (it.extension == "mp3" || it.extension == "wav") }
+            ?.filter { it.isFile && it.extension.lowercase() in AUDIO_EXTENSIONS }
             ?: return
         var total = files.sumOf { it.length() }
         if (total <= maxBytes) return
@@ -124,7 +138,9 @@ class BreezeAudioCache(
     fun stats(): Pair<Int, Long> {
         val folder = cacheDirProvider()
         if (!folder.isDirectory) return 0 to 0L
-        val files = folder.listFiles()?.filter { it.isFile && it.extension == "mp3" } ?: emptyList()
+        val files = folder.listFiles()
+            ?.filter { it.isFile && it.extension.lowercase() in STREAM_EXTENSIONS }
+            ?: emptyList()
         return files.size to files.sumOf { it.length() }
     }
 
@@ -138,6 +154,9 @@ class BreezeAudioCache(
 
     companion object {
         const val DEFAULT_MAX_CACHE_BYTES = 500L * 1024L * 1024L
+
+        internal val AUDIO_EXTENSIONS = setOf("mp3", "opus", "wav")
+        internal val STREAM_EXTENSIONS = setOf("mp3", "opus")
 
         val instance: BreezeAudioCache by lazy {
             BreezeAudioCache { File(appCtx.filesDir, "breeze_audio_cache") }

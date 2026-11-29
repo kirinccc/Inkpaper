@@ -190,6 +190,7 @@ import io.legado.app.inkpaper.design.InkThemePreset
 import io.legado.app.inkpaper.ui.reader.InkReaderActions
 import io.legado.app.inkpaper.ui.reader.InkReaderOverlay
 import io.legado.app.inkpaper.ui.reader.InkReaderOverlayState
+import io.legado.app.inkpaper.tts.BreezePackManager
 import io.legado.app.utils.postEvent
 import io.legado.app.utils.putPrefBoolean
 import com.script.rhino.runScriptWithContext
@@ -1817,6 +1818,12 @@ class ReadBookActivity : BaseReadBookActivity(),
             upBookmarkIndicator()
             if (relativePosition == 0) {
                 upSeekBarProgress()
+                BreezePackManager.launchWifiSilentPrefetch(
+                    lifecycleScope,
+                    this@ReadBookActivity,
+                    ReadBook.book,
+                    ReadBook.durChapterIndex,
+                )
             }
             loadStates = false
             loadReviewSummaryIfNeeded()

@@ -6,4 +6,10 @@
     <exclude
         domain="sharedpref"
         path="js_source_api_credentials.xml.bak" />
+    <exclude
+        domain="file"
+        path="breeze_audio_cache" />
+    <exclude
+        domain="file"
+        path="breeze_packs" />
 </full-backup-content>

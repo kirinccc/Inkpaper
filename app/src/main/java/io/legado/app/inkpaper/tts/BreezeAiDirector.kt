@@ -221,18 +221,26 @@ class BreezeAiDirector(
     }
 
     private fun renderTaggedParagraph(segments: List<DramaSpeechSegment>): String {
-        val seenQuotes = HashSet<Int>()
-        return buildString {
-            for (seg in segments) {
-                if (seg.isDialogue && seg.quoteGlobalIndex >= 0) {
-                    if (seenQuotes.add(seg.quoteGlobalIndex)) {
-                        append("[Q${seg.quoteGlobalIndex}]“").append(seg.text).append("”")
-                    }
-                } else {
-                    append(seg.text)
+        val sb = StringBuilder()
+        var openQuote = -1
+        for (seg in segments) {
+            if (seg.isDialogue && seg.quoteGlobalIndex >= 0) {
+                if (openQuote != seg.quoteGlobalIndex) {
+                    if (openQuote >= 0) sb.append("”")
+                    sb.append("[Q${seg.quoteGlobalIndex}]“")
+                    openQuote = seg.quoteGlobalIndex
                 }
+                sb.append(seg.text)
+            } else {
+                if (openQuote >= 0) {
+                    sb.append("”")
+                    openQuote = -1
+                }
+                sb.append(seg.text)
             }
         }
+        if (openQuote >= 0) sb.append("”")
+        return sb.toString()
     }
 
     private fun callLlmForBatch(
@@ -241,7 +249,7 @@ class BreezeAiDirector(
     ): List<QuoteAttribution> {
         val roster = BreezeCastStore.instance.buildCastingRosterForPrompt(BreezeTtsConfig.narratorVoiceId)
         val systemPrompt = buildString {
-            append("你是有声书剧本导演与选角总监。请为文本中带编号的对白 [Q编号] 判断：speaker(角色名)、gender(严格 M/F/U)、age(youth/adult/elder)、persona(6字内人设声线，如“清冷御姐”“沉稳青年男”)、voice_id(从候选音色库中严格按性别选最贴合人设的voice_id，严禁男选女或女选男)、emotion(10字内语气指令)、vocal(仅限 \"\" / \"轻笑\" / \"叹气\")。\n")
+            append("你是有声书剧本导演与选角总监。请为文本中带编号的对白 [Q编号] 判断：speaker(角色名)、gender(严格 M/F/U)、age(youth/adult/elder)、persona(6字内人设声线，如“清冷御姐”“沉稳青年男”)、voice_id(从候选音色库中严格按性别选最贴合人设的voice_id，严禁男选女或女选男)、emotion(10字内语气指令)、vocal(仅限 \"\" / \"笑\" / \"叹气\" / \"咳嗽\" / \"清嗓子\")。\n")
             if (knownCharacters.isNotEmpty()) {
                 append("本书已知角色（优先复用原名）：").append(knownCharacters.joinToString("、")).append("\n")
             }
@@ -249,7 +257,7 @@ class BreezeAiDirector(
                 append("候选音色库：\n").append(roster).append("\n")
             }
             append("严格输出 JSON 数组，不要输出任何额外解释：\n")
-            append("[{\"q\":0,\"speaker\":\"林凡\",\"gender\":\"M\",\"age\":\"youth\",\"persona\":\"沉稳青年男\",\"voice_id\":\"voc_xxx\",\"emotion\":\"冷淡试探\",\"vocal\":\"轻笑\"}]")
+            append("[{\"q\":0,\"speaker\":\"林凡\",\"gender\":\"M\",\"age\":\"youth\",\"persona\":\"沉稳青年男\",\"voice_id\":\"voc_xxx\",\"emotion\":\"冷淡试探\",\"vocal\":\"笑\"}]")
         }
 
         val payload = JsonObject().apply {
@@ -316,6 +324,7 @@ class BreezeAiDirector(
             attributions: Map<Int, QuoteAttribution>,
         ): List<List<DramaSpeechSegment>> {
             if (attributions.isEmpty()) return baseChapterSegments
+            val taggedQuotes = HashSet<Int>()
             return baseChapterSegments.map { paragraphSegments ->
                 paragraphSegments.map { seg ->
                     val attr = if (seg.isDialogue && seg.quoteGlobalIndex >= 0) {
@@ -328,11 +337,15 @@ class BreezeAiDirector(
                         val age = attr.age.lowercase().takeIf { it in setOf("youth", "adult", "elder") } ?: seg.ageHint
                         val emotion = attr.emotion.trim().ifBlank { seg.emotionInstruction }
                         val vocalTag = when (attr.vocal.trim()) {
-                            "轻笑", "笑" -> "[轻笑]"
+                            "轻笑", "笑" -> "[笑]"
                             "叹气", "叹息" -> "[叹气]"
+                            "咳嗽", "咳" -> "[咳嗽]"
+                            "清嗓子" -> "[清嗓子]"
                             else -> ""
                         }
-                        val nextText = if (vocalTag.isNotEmpty() && !seg.text.contains(vocalTag)) {
+                        val alreadyTagged = OFFICIAL_VOCAL_TAGS.any { seg.text.startsWith(it) }
+                        val isFirstChunkOfQuote = seg.quoteGlobalIndex >= 0 && taggedQuotes.add(seg.quoteGlobalIndex)
+                        val nextText = if (vocalTag.isNotEmpty() && isFirstChunkOfQuote && !alreadyTagged) {
                             "$vocalTag ${seg.text}"
                         } else {
                             seg.text
@@ -348,5 +361,7 @@ class BreezeAiDirector(
                 }
             }
         }
+
+        private val OFFICIAL_VOCAL_TAGS = listOf("[笑]", "[叹气]", "[咳嗽]", "[清嗓子]")
     }
 }

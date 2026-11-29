@@ -20,8 +20,25 @@ class BreezeCreditExhaustedException(message: String) : IOException(message)
 class BreezeAuthException(message: String) : IOException(message)
 class BreezeApiException(val code: Int, message: String) : IOException(message)
 
+data class BreezeAudioStream(val stream: InputStream, val extension: String)
+
 object BreezeApiClient {
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+    internal fun requiresApiKey(baseUrl: String): Boolean = !BreezeTtsConfig.isLanHttpUrl(baseUrl)
+
+    private fun Request.Builder.applyAuthHeaders(
+        apiKey: String,
+        studioToken: String,
+    ): Request.Builder {
+        if (apiKey.isNotBlank()) {
+            header("xi-api-key", apiKey)
+        } else if (studioToken.isNotBlank()) {
+            header("X-Studio-Token", studioToken)
+            header("xi-api-key", studioToken)
+        }
+        return this
+    }
 
     internal fun buildSpeechRequestJson(
         text: String,
@@ -168,10 +185,13 @@ object BreezeApiClient {
 
     suspend fun syncVoices(
         apiKey: String = BreezeTtsConfig.apiKey,
-        baseUrl: String = BreezeTtsConfig.baseUrl,
+        baseUrl: String = BreezeTtsConfig.effectiveApiBaseUrl(),
+        studioToken: String = BreezeTtsConfig.studioToken,
     ): Result<List<BreezeVoiceProfile>> = withContext(Dispatchers.IO) {
         runCatching {
-            if (apiKey.isBlank()) throw BreezeAuthException("请先填写 Breeze API Key")
+            if (apiKey.isBlank() && requiresApiKey(baseUrl)) {
+                throw BreezeAuthException("请先填写 Breeze API Key")
+            }
             val base = baseUrl.trimEnd('/')
             val queries = listOf(
                 "$base/voices?voice_type=personal&page_size=50",
@@ -181,7 +201,7 @@ object BreezeApiClient {
 
             val merged = LinkedHashMap<String, BreezeVoiceProfile>()
             for (qUrl in queries) {
-                val fetched = runCatching { fetchVoicesPage(qUrl, apiKey) }.getOrNull().orEmpty()
+                val fetched = runCatching { fetchVoicesPage(qUrl, apiKey, studioToken) }.getOrNull().orEmpty()
                 for (voice in fetched) {
                     if (isChineseOrPersonalVoice(voice)) {
                         merged.putIfAbsent(voice.voiceId, voice)
@@ -197,7 +217,7 @@ object BreezeApiClient {
                     ),
                 )
             } else {
-                fetchVoicesPage("$base/voices?page_size=100", apiKey)
+                fetchVoicesPage("$base/voices?page_size=100", apiKey, studioToken)
             }
 
             if (voices.isEmpty()) {
@@ -209,11 +229,15 @@ object BreezeApiClient {
         }
     }
 
-    private fun fetchVoicesPage(url: String, apiKey: String): List<BreezeVoiceProfile> {
+    private fun fetchVoicesPage(
+        url: String,
+        apiKey: String,
+        studioToken: String = BreezeTtsConfig.studioToken,
+    ): List<BreezeVoiceProfile> {
         val request = Request.Builder()
             .url(url)
             .get()
-            .header("xi-api-key", apiKey)
+            .applyAuthHeaders(apiKey, studioToken)
             .header("Accept", "application/json")
             .build()
         return okHttpClient.newCall(request).execute().use { response ->
@@ -269,17 +293,39 @@ object BreezeApiClient {
         text: String,
         instruction: String = "",
         apiKey: String = BreezeTtsConfig.apiKey,
-        baseUrl: String = BreezeTtsConfig.baseUrl,
+        baseUrl: String = BreezeTtsConfig.effectiveApiBaseUrl(),
         modelId: String = BreezeTtsConfig.modelId,
-    ): InputStream = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) throw BreezeAuthException("请先填写 Breeze API Key")
+        studioToken: String = BreezeTtsConfig.studioToken,
+    ): InputStream = streamSpeechWithFormat(
+        voiceId = voiceId,
+        text = text,
+        instruction = instruction,
+        apiKey = apiKey,
+        baseUrl = baseUrl,
+        modelId = modelId,
+        studioToken = studioToken,
+    ).stream
+
+    suspend fun streamSpeechWithFormat(
+        voiceId: String,
+        text: String,
+        instruction: String = "",
+        apiKey: String = BreezeTtsConfig.apiKey,
+        baseUrl: String = BreezeTtsConfig.effectiveApiBaseUrl(),
+        modelId: String = BreezeTtsConfig.modelId,
+        studioToken: String = BreezeTtsConfig.studioToken,
+    ): BreezeAudioStream = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank() && requiresApiKey(baseUrl)) {
+            throw BreezeAuthException("请先填写 Breeze API Key")
+        }
         val targetVoiceId = voiceId.ifBlank {
             BreezeTtsConfig.narratorVoiceId.ifBlank {
                 throw BreezeApiException(400, "请先同步并选择默认音色")
             }
         }
+        val outputFormat = if (BreezeTtsConfig.isLanHttpUrl(baseUrl)) "opus" else "mp3"
         val encodedVoice = URLEncoder.encode(targetVoiceId, "UTF-8")
-        val url = "${baseUrl.trimEnd('/')}/text-to-speech/$encodedVoice/stream?output_format=mp3"
+        val url = "${baseUrl.trimEnd('/')}/text-to-speech/$encodedVoice/stream?output_format=$outputFormat"
         val payload = buildSpeechRequestJson(text = text, modelId = modelId, instruction = instruction)
         val retryDelays = longArrayOf(1200L, 2500L)
 
@@ -289,9 +335,9 @@ object BreezeApiClient {
                 val request = Request.Builder()
                     .url(url)
                     .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                    .header("xi-api-key", apiKey)
+                    .applyAuthHeaders(apiKey, studioToken)
                     .header("Content-Type", "application/json")
-                    .header("Accept", "audio/mpeg, application/octet-stream")
+                    .header("Accept", "audio/ogg, audio/mpeg, application/octet-stream")
                     .build()
                 val response = okHttpClient.newCall(request).execute()
                 val contentType = response.header("Content-Type").orEmpty().lowercase()
@@ -310,6 +356,13 @@ object BreezeApiClient {
                     response.close()
                     throw mapHttpError(response.code, errBody)
                 }
+                val extension = if (!contentType.contains("mpeg") &&
+                    (contentType.contains("ogg") || contentType.contains("opus") || outputFormat == "opus")
+                ) {
+                    "opus"
+                } else {
+                    "mp3"
+                }
                 val rawStream = response.body.byteStream()
                 val pushback = PushbackInputStream(rawStream, 1)
                 val firstByte = pushback.read()
@@ -318,7 +371,7 @@ object BreezeApiClient {
                     throw IOException("Breeze TTS 返回了空音频流")
                 }
                 pushback.unread(firstByte)
-                return@withContext pushback
+                return@withContext BreezeAudioStream(pushback, extension)
             } catch (e: SocketTimeoutException) {
                 lastError = e
                 if (attempt < retryDelays.size) {
@@ -336,10 +389,13 @@ object BreezeApiClient {
         personaDescription: String,
         sampleText: String,
         apiKey: String = BreezeTtsConfig.apiKey,
-        baseUrl: String = BreezeTtsConfig.baseUrl,
+        baseUrl: String = BreezeTtsConfig.effectiveApiBaseUrl(),
+        studioToken: String = BreezeTtsConfig.studioToken,
     ): Result<BreezeVoiceProfile> = withContext(Dispatchers.IO) {
         runCatching {
-            if (apiKey.isBlank()) throw BreezeAuthException("请先填写 Breeze API Key")
+            if (apiKey.isBlank() && requiresApiKey(baseUrl)) {
+                throw BreezeAuthException("请先填写 Breeze API Key")
+            }
             val designUrl = "${baseUrl.trimEnd('/')}/voice-previews/design/stream"
             val designBody = JsonObject().apply {
                 addProperty("voice_description", personaDescription)
@@ -349,7 +405,7 @@ object BreezeApiClient {
             val designReq = Request.Builder()
                 .url(designUrl)
                 .post(designBody.toRequestBody(JSON_MEDIA_TYPE))
-                .header("xi-api-key", apiKey)
+                .applyAuthHeaders(apiKey, studioToken)
                 .header("Content-Type", "application/json")
                 .build()
 
@@ -375,7 +431,7 @@ object BreezeApiClient {
             val saveReq = Request.Builder()
                 .url(saveUrl)
                 .post(saveBody.toRequestBody(JSON_MEDIA_TYPE))
-                .header("xi-api-key", apiKey)
+                .applyAuthHeaders(apiKey, studioToken)
                 .header("Content-Type", "application/json")
                 .build()
 
@@ -390,7 +446,7 @@ object BreezeApiClient {
                 }.getOrDefault("")
             }
 
-            val refreshed = syncVoices(apiKey, baseUrl).getOrDefault(emptyList())
+            val refreshed = syncVoices(apiKey, baseUrl, studioToken).getOrDefault(emptyList())
             val found = refreshed.firstOrNull {
                 (savedVoiceId.isNotBlank() && it.voiceId == savedVoiceId) || it.name == voiceName
             }
