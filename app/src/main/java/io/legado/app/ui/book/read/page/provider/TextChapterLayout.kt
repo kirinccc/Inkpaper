@@ -424,6 +424,13 @@ class TextChapterLayout(
                 stringBuilder.append("\n")
             }
             durY += titleBottomSpacing
+            if (titleBottomSpacing <= 0 && pageAnim == PageAnim.scrollPageAnim) {
+                durY += resolveScrollTitleSpacingPx(
+                    pageAnim == PageAnim.scrollPageAnim,
+                    titleBottomSpacing,
+                    8.dpToPx()
+                )
+            }
 
             // 如果是单图模式且当前页有内容，强制分页
             if (isSingleImageStyle && pendingTextPage.lines.isNotEmpty() && contents.isNotEmpty()) {
@@ -617,7 +624,7 @@ class TextChapterLayout(
             appDb.bookChapterDao.upWordCount(bookChapter.bookUrl, bookChapter.url, chapterWordCount)
         }
         val textPage = pendingTextPage
-        val endPadding = 20.dpToPx()
+        val endPadding = resolveChapterEndPaddingPx(pageAnim == PageAnim.scrollPageAnim, 20.dpToPx(), 56.dpToPx())
         val durYPadding = durY + endPadding
         if (textPage.height < durYPadding) {
             textPage.height = durYPadding
@@ -1262,7 +1269,11 @@ class TextChapterLayout(
                         if (ty > titleTopSpacing) ty else titleTopSpacing.toFloat()
                     }
 
-                    else -> durY + titleTopSpacing
+                    else -> durY + resolveScrollTitleSpacingPx(
+                        pageAnim == PageAnim.scrollPageAnim,
+                        titleTopSpacing,
+                        16.dpToPx()
+                    )
                 }
             }
 
@@ -1823,4 +1834,26 @@ internal object HangingPunctuationRule {
         }
         return false
     }
+}
+
+/**
+ * 章节结尾留白:滚动模式下章节连续排布,需要更宽裕的间距区分章与章
+ */
+internal fun resolveChapterEndPaddingPx(
+    isScrollPageAnim: Boolean,
+    defaultPaddingPx: Int,
+    scrollPaddingPx: Int,
+): Int = if (isScrollPageAnim) scrollPaddingPx else defaultPaddingPx
+
+/**
+ * 标题上下间距:用户未设置时滚动模式补充自然留白,非滚动模式保持原样
+ */
+internal fun resolveScrollTitleSpacingPx(
+    isScrollPageAnim: Boolean,
+    configuredSpacingPx: Int,
+    defaultScrollSpacingPx: Int,
+): Int = when {
+    configuredSpacingPx > 0 -> configuredSpacingPx
+    isScrollPageAnim -> defaultScrollSpacingPx
+    else -> 0
 }

@@ -160,13 +160,20 @@ class ScrollPageDelegate(readView: ReadView) : PageDelegate(readView) {
             return -visibleHeight
         }
         val visiblePage = readView.getCurVisiblePage()
+        if (visiblePage.lines.isEmpty()) {
+            return -visibleHeight
+        }
         val isTextStyle = book.getImageStyle().equals(Book.imgStyleText, true)
         if (!isTextStyle && visiblePage.hasImageOrEmpty()) {
             return -visibleHeight
         }
-        val lastLineTop = visiblePage.lines.last().lineTop.toInt()
-        val offset = lastLineTop - ChapterProvider.paddingTop
-        return -offset
+        val lastLine = visiblePage.lines.last()
+        return resolveNextPageOffset(
+            lastLineTop = lastLine.lineTop,
+            lastLineBottom = lastLine.lineBottom,
+            paddingTop = ChapterProvider.paddingTop,
+            visibleHeight = visibleHeight,
+        )
     }
 
     private fun calcPrevPageOffset(): Int {
@@ -176,6 +183,9 @@ class ScrollPageDelegate(readView: ReadView) : PageDelegate(readView) {
             return visibleHeight
         }
         val visiblePage = readView.getCurVisiblePage()
+        if (visiblePage.lines.isEmpty()) {
+            return visibleHeight
+        }
         val isTextStyle = book.getImageStyle().equals(Book.imgStyleText, true)
         if (!isTextStyle && visiblePage.hasImageOrEmpty()) {
             return visibleHeight
@@ -184,4 +194,21 @@ class ScrollPageDelegate(readView: ReadView) : PageDelegate(readView) {
         val offset = visibleHeight - (firstLineBottom - ChapterProvider.paddingTop)
         return offset
     }
+}
+
+/**
+ * 计算点击下一页的滚动距离，至少滚动一行的可见高度，避免在章末返回 0 卡住。
+ */
+internal fun resolveNextPageOffset(
+    lastLineTop: Float,
+    lastLineBottom: Float,
+    paddingTop: Int,
+    visibleHeight: Int,
+): Int {
+    val offset = lastLineTop.toInt() - paddingTop
+    if (offset <= 0) {
+        val fallback = (lastLineBottom.toInt() - paddingTop).takeIf { it > 0 } ?: visibleHeight
+        return -fallback
+    }
+    return -offset
 }

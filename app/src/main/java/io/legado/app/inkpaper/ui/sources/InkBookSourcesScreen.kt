@@ -100,6 +100,7 @@ fun InkBookSourcesScreen(
     val subscriptions by viewModel.subscriptions.collectAsStateWithLifecycle()
     val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
     val isSyncingSub by viewModel.isSyncingSub.collectAsStateWithLifecycle()
+    val isCheckingSources by viewModel.isCheckingSources.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
 
     var showImportSheet by remember { mutableStateOf(false) }
@@ -218,7 +219,24 @@ fun InkBookSourcesScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(statusMessage.orEmpty(), color = colors.ink, fontSize = 12.5.sp, modifier = Modifier.weight(1f))
-                Text("关闭", color = colors.inkSecondary, fontSize = 12.sp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (isCheckingSources) {
+                        Text(
+                            text = "停止校验",
+                            color = colors.ink,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { viewModel.stopChecking(context) }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                    Text("关闭", color = colors.inkSecondary, fontSize = 12.sp)
+                }
             }
         }
 
@@ -264,6 +282,7 @@ fun InkBookSourcesScreen(
                                 when (part.checkStatus) {
                                     BookSourceCheckState.PASSED -> "可用"
                                     BookSourceCheckState.FAILED -> "校验失效"
+                                    BookSourceCheckState.UNCHECKABLE -> "无法校验"
                                     else -> null
                                 },
                                 if (part.hasExploreUrl && part.enabledExplore) "支持发现" else null,
@@ -371,10 +390,18 @@ fun InkBookSourcesScreen(
         ) {
             Column(modifier = Modifier.padding(bottom = 24.dp)) {
                 InkListRow(
-                    title = "校验当前列表书源 (${sources.size})",
+                    title = if (isCheckingSources) {
+                        "停止当前书源校验"
+                    } else {
+                        "校验当前列表书源 (${sources.size})"
+                    },
                     onClick = {
                         showBatchSheet = false
-                        viewModel.checkFilteredSources(context)
+                        if (isCheckingSources) {
+                            viewModel.stopChecking(context)
+                        } else {
+                            viewModel.checkFilteredSources(context)
+                        }
                     },
                 )
                 InkListRow(

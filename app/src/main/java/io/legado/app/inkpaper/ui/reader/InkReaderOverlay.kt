@@ -101,6 +101,8 @@ data class InkReaderOverlayState(
     val showMoreTypographySheet: Boolean = false,
     val brightnessAuto: Boolean = true,
     val brightness: Float = 0.5f,
+    val pageAnim: Int = ReadBookConfig.pageAnim,
+    val paragraphMode: Boolean = false,
 ) {
     val hasAnyVisibleLayer: Boolean
         get() = visible || showQuickSettings || showMoreActions ||
@@ -160,6 +162,16 @@ private val paperBgPresets = listOf(
     PaperBgPreset("墨夜", "#141413", "#C9C7C0", false),
     PaperBgPreset("纯黑", "#000000", "#BDBBB4", false),
 )
+
+/**
+ * 翻页动画值到快速设置面板下标（仿真/覆盖/滑动/滚动）的映射。
+ */
+internal fun pageAnimToSegmentIndex(pageAnim: Int): Int = when (pageAnim) {
+    PageAnim.coverPageAnim -> 1
+    PageAnim.slidePageAnim -> 2
+    PageAnim.scrollPageAnim -> 3
+    else -> 0
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -389,15 +401,8 @@ fun InkReaderOverlay(
             var selectedBgHex by remember(state.showQuickSettings) {
                 mutableStateOf(ReadBookConfig.durConfig.curBgStr())
             }
-            var selectedPageAnim by remember(state.showQuickSettings) {
-                mutableIntStateOf(
-                    when (ReadBookConfig.pageAnim) {
-                        PageAnim.coverPageAnim -> 1
-                        PageAnim.slidePageAnim -> 2
-                        PageAnim.scrollPageAnim -> 3
-                        else -> 0
-                    },
-                )
+            var selectedPageAnim by remember(state.showQuickSettings, state.pageAnim) {
+                mutableIntStateOf(pageAnimToSegmentIndex(state.pageAnim))
             }
             var spacingIndex by remember(state.showQuickSettings) {
                 mutableIntStateOf(
@@ -561,27 +566,36 @@ fun InkReaderOverlay(
                 }
 
                 // 翻页
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Text("翻页", color = colors.inkSecondary, fontSize = 13.sp)
-                    InkSegmentedControl(
-                        options = listOf("仿真", "覆盖", "滑动", "滚动"),
-                        selectedIndex = selectedPageAnim,
-                        onSelect = { index ->
-                            selectedPageAnim = index
-                            val anim = when (index) {
-                                1 -> PageAnim.coverPageAnim
-                                2 -> PageAnim.slidePageAnim
-                                3 -> PageAnim.scrollPageAnim
-                                else -> PageAnim.simulationPageAnim
-                            }
-                            actions.onPageAnimChanged(anim)
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text("翻页", color = colors.inkSecondary, fontSize = 13.sp)
+                        InkSegmentedControl(
+                            options = listOf("仿真", "覆盖", "滑动", "滚动"),
+                            selectedIndex = selectedPageAnim,
+                            onSelect = { index ->
+                                selectedPageAnim = index
+                                val anim = when (index) {
+                                    1 -> PageAnim.coverPageAnim
+                                    2 -> PageAnim.slidePageAnim
+                                    3 -> PageAnim.scrollPageAnim
+                                    else -> PageAnim.simulationPageAnim
+                                }
+                                actions.onPageAnimChanged(anim)
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (state.paragraphMode) {
+                        Text(
+                            text = "当前为段落阅读模式，选择翻页方式将自动退出段落模式",
+                            color = colors.inkSecondary,
+                            fontSize = 11.5.sp,
+                        )
+                    }
                 }
 
                 // 排版间距

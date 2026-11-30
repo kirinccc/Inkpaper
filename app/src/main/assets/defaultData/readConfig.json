@@ -44,7 +44,8 @@
     "tipHeaderRight": 2,
     "titleBottomSpacing": 0,
     "titleMode": 0,
-    "titleSize": 4,
+    "titleSize": 6,
+    "titleTypographyVersion": 1,
     "titleTopSpacing": 0
   },
   {
@@ -58,7 +59,9 @@
     "bgType": 0,
     "bgTypeNight": 0,
     "darkStatusIcon": true,
-    "darkStatusIconNight": false
+    "darkStatusIconNight": false,
+    "titleSize": 6,
+    "titleTypographyVersion": 1
   },
   {
     "name": "预设2",
@@ -71,7 +74,9 @@
     "bgType": 0,
     "bgTypeNight": 0,
     "darkStatusIcon": true,
-    "darkStatusIconNight": false
+    "darkStatusIconNight": false,
+    "titleSize": 6,
+    "titleTypographyVersion": 1
   },
   {
     "name": "预设3",
@@ -84,7 +89,9 @@
     "bgType": 0,
     "bgTypeNight": 0,
     "darkStatusIcon": false,
-    "darkStatusIconNight": false
+    "darkStatusIconNight": false,
+    "titleSize": 6,
+    "titleTypographyVersion": 1
   },
   {
     "name": "预设4",
@@ -97,7 +104,9 @@
     "bgType": 0,
     "bgTypeNight": 0,
     "darkStatusIcon": false,
-    "darkStatusIconNight": false
+    "darkStatusIconNight": false,
+    "titleSize": 6,
+    "titleTypographyVersion": 1
   },
   {
     "name": "预设5",
@@ -110,6 +119,8 @@
     "bgType": 0,
     "bgTypeNight": 0,
     "darkStatusIcon": false,
-    "darkStatusIconNight": false
+    "darkStatusIconNight": false,
+    "titleSize": 6,
+    "titleTypographyVersion": 1
   }
 ]

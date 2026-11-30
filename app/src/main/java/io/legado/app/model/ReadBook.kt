@@ -81,6 +81,24 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.min
 
+/**
+ * 邻章加载完成时，如果用户在等待期间已经滑入该章，则需要把它晋升为当前章。
+ * @return 0 表示晋升为当前章，否则返回原分支偏移
+ */
+internal fun resolvePromotedChapterSlot(
+    initialOffset: Int,
+    currentOffset: Int,
+    hasCurrentChapter: Boolean,
+): Int {
+    if ((initialOffset == 1 || initialOffset == -1) &&
+        currentOffset == 0 &&
+        !hasCurrentChapter
+    ) {
+        return 0
+    }
+    return initialOffset
+}
+
 internal fun resolveHighlightChapterPosition(
     rawPosition: Int,
     sourceTitleLength: Int,
@@ -1296,6 +1314,23 @@ object ReadBook : CoroutineScope by MainScope() {
         }
     }
 
+    /**
+     * 滑动到章节边界时补发邻章加载，避免邻章未就绪导致边界卡死。
+     * @param offset 1 为下一章，-1 为上一章
+     */
+    fun ensureAdjacentChapterLoaded(offset: Int) {
+        if (offset != 1 && offset != -1) return
+        val targetIndex = durChapterIndex + offset
+        if (book == null || targetIndex !in 0 until simulatedChapterSize) return
+        if (offset == 1 && nextTextChapter != null) return
+        if (offset == -1 && prevTextChapter != null) return
+        synchronized(this) {
+            if (loadingChapters.contains(targetIndex)) return
+            if (chapterLoadingJobs[targetIndex]?.isActive == true) return
+            loadContent(targetIndex, upContent = true, resetPageOffset = false)
+        }
+    }
+
     suspend fun buildReplacePreview(sourcePosition: Int): ReplacePreview? {
         val currentBook = book ?: return null
         val sourceChapter = curTextChapter?.takeIf {
@@ -1390,11 +1425,13 @@ object ReadBook : CoroutineScope by MainScope() {
         success: (() -> Unit)? = null,
     ) {
         val requestBook = book ?: return
+        var loadingAdded = false
         Coroutine.async {
             val book = requestBook
             val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, index) ?: return@async
             val contentToken = BookHelp.contentSaveToken(book, chapter)
             if (addLoading(index)) {
+                loadingAdded = true
                 BookHelp.getContent(book, chapter)?.let {
                     contentLoadFinish(
                         book,
@@ -1415,6 +1452,7 @@ object ReadBook : CoroutineScope by MainScope() {
                 )
             }
         }.onError {
+            if (loadingAdded) removeLoading(index)
             AppLog.put("加载正文出错\n${it.localizedMessage}")
         }
     }
@@ -1579,59 +1617,85 @@ object ReadBook : CoroutineScope by MainScope() {
                     callBack?.upMenuView()
                     var available = false
                     for (page in textChapter.layoutChannel) {
-                        ensureContentCurrent(book, contentToken)
-                        val index = page.index
-                        val positionReady = resolvePendingPdfJump(book, textChapter, page) &&
-                            resolvePendingHighlightJump(book, textChapter)
-                        if (positionReady && !available && page.containPos(durChapterPos)) {
-                            if (upContent) {
-                                callBack?.upContent(
-                                    offset,
-                                    shouldResetPageOffset,
-                                    readPositionVersion = readPositionVersion,
-                                )
-                            }
-                            available = true
-                        }
-                        if (positionReady && upContent && isScroll) {
-                            if (max(index - 3, 0) < durPageIndex) {
-                                callBack?.upContent(offset, false)
-                            }
-                        }
-                        callBack?.onLayoutPageCompleted(index, page)
+                        available = layoutCurrentChapterPage(
+                            book = book,
+                            textChapter = textChapter,
+                            contentToken = contentToken,
+                            page = page,
+                            offset = offset,
+                            upContent = upContent,
+                            shouldResetPageOffset = shouldResetPageOffset,
+                            readPositionVersion = readPositionVersion,
+                            available = available,
+                        )
                     }
                     ensureContentCurrent(book, contentToken)
                     finishPendingPdfJump(book, textChapter)
                     val restoredAnchor = resolvePendingHighlightAnchor(book, textChapter)
-                    if (upContent) {
-                        callBack?.upContent(
-                            offset,
-                            restoredAnchor || (!available && shouldResetPageOffset),
-                            readPositionVersion = readPositionVersion,
-                        )
-                    }
-                    curPageChanged(
-                        syncReadAloudFollow = BaseReadAloudService.shouldSyncSpeechNavigation(),
-                        updateReadAloud = updateReadAloud
+                    finishCurrentChapterLayout(
+                        offset = offset,
+                        resetPageOffset = restoredAnchor || (!available && shouldResetPageOffset),
+                        upContent = upContent,
+                        readPositionVersion = readPositionVersion,
+                        updateReadAloud = updateReadAloud,
                     )
-                    callBack?.contentLoadFinish()
                 }
 
                 -1 -> prevChapterLoadingLock.withLock {
-                    withContext(Main) {
+                    val promotedSlot = withContext(Main) {
                         ensureContentCurrent(book, contentToken)
                         ensureActive()
-                        prevTextChapter?.invalidateHighlightRuleMatches()
-                        prevTextChapter = textChapter
-                        observeHighlightRuleLayout(textChapter)
-                    }
-                    textChapter.layoutChannel.receiveAsFlow().collect { ensureContentCurrent(book, contentToken) }
-                    if (upContent) {
-                        callBack?.upContent(
-                            offset,
-                            shouldResetPageOffset,
-                            readPositionVersion = readPositionVersion,
+                        val slot = resolvePromotedChapterSlot(
+                            initialOffset = offset,
+                            currentOffset = chapter.index - durChapterIndex,
+                            hasCurrentChapter = curTextChapter != null,
                         )
+                        if (slot == 0) {
+                            curTextChapter = textChapter
+                            observeHighlightRuleLayout(textChapter)
+                            callBack?.upMenuView()
+                        } else {
+                            prevTextChapter?.invalidateHighlightRuleMatches()
+                            prevTextChapter = textChapter
+                            observeHighlightRuleLayout(textChapter)
+                        }
+                        slot
+                    }
+                    if (promotedSlot == 0) {
+                        var available = false
+                        for (page in textChapter.layoutChannel) {
+                            available = layoutCurrentChapterPage(
+                                book = book,
+                                textChapter = textChapter,
+                                contentToken = contentToken,
+                                page = page,
+                                offset = 0,
+                                upContent = upContent,
+                                shouldResetPageOffset = shouldResetPageOffset,
+                                readPositionVersion = readPositionVersion,
+                                available = available,
+                            )
+                        }
+                        ensureContentCurrent(book, contentToken)
+                        finishPendingPdfJump(book, textChapter)
+                        val restoredAnchor = resolvePendingHighlightAnchor(book, textChapter)
+                        finishCurrentChapterLayout(
+                            offset = 0,
+                            resetPageOffset = restoredAnchor || (!available && shouldResetPageOffset),
+                            upContent = upContent,
+                            readPositionVersion = readPositionVersion,
+                            updateReadAloud = updateReadAloud,
+                        )
+                    } else {
+                        textChapter.layoutChannel.receiveAsFlow()
+                            .collect { ensureContentCurrent(book, contentToken) }
+                        if (upContent) {
+                            callBack?.upContent(
+                                offset,
+                                shouldResetPageOffset,
+                                readPositionVersion = readPositionVersion,
+                            )
+                        }
                     }
                 }
 
@@ -1639,12 +1703,38 @@ object ReadBook : CoroutineScope by MainScope() {
                     withContext(Main) {
                         ensureContentCurrent(book, contentToken)
                         ensureActive()
-                        nextTextChapter?.invalidateHighlightRuleMatches()
-                        nextTextChapter = textChapter
-                        observeHighlightRuleLayout(textChapter)
+                        val slot = resolvePromotedChapterSlot(
+                            initialOffset = offset,
+                            currentOffset = chapter.index - durChapterIndex,
+                            hasCurrentChapter = curTextChapter != null,
+                        )
+                        if (slot == 0) {
+                            curTextChapter = textChapter
+                            observeHighlightRuleLayout(textChapter)
+                            callBack?.upMenuView()
+                        } else {
+                            nextTextChapter?.invalidateHighlightRuleMatches()
+                            nextTextChapter = textChapter
+                            observeHighlightRuleLayout(textChapter)
+                        }
                     }
+                    var available = false
                     for (page in textChapter.layoutChannel) {
                         ensureContentCurrent(book, contentToken)
+                        if (curTextChapter === textChapter) {
+                            available = layoutCurrentChapterPage(
+                                book = book,
+                                textChapter = textChapter,
+                                contentToken = contentToken,
+                                page = page,
+                                offset = 0,
+                                upContent = upContent,
+                                shouldResetPageOffset = shouldResetPageOffset,
+                                readPositionVersion = readPositionVersion,
+                                available = available,
+                            )
+                            continue
+                        }
                         if (page.index > 1) {
                             continue
                         }
@@ -1655,6 +1745,18 @@ object ReadBook : CoroutineScope by MainScope() {
                                 readPositionVersion = readPositionVersion,
                             )
                         }
+                    }
+                    if (curTextChapter === textChapter) {
+                        ensureContentCurrent(book, contentToken)
+                        finishPendingPdfJump(book, textChapter)
+                        val restoredAnchor = resolvePendingHighlightAnchor(book, textChapter)
+                        finishCurrentChapterLayout(
+                            offset = 0,
+                            resetPageOffset = restoredAnchor || (!available && shouldResetPageOffset),
+                            upContent = upContent,
+                            readPositionVersion = readPositionVersion,
+                            updateReadAloud = updateReadAloud,
+                        )
                     }
                 }
             }
@@ -1710,70 +1812,122 @@ object ReadBook : CoroutineScope by MainScope() {
                     callBack?.upMenuView()
                     var available = false
                     for (page in textChapter.layoutChannel) {
-                        ensureContentCurrent(book, contentToken)
-                        val index = page.index
-                        val positionReady = resolvePendingPdfJump(book, textChapter, page) &&
-                            resolvePendingHighlightJump(book, textChapter)
-                        if (positionReady && !available && page.containPos(durChapterPos)) {
-                            if (upContent) {
-                                callBack?.upContent(
-                                    offset,
-                                    shouldResetPageOffset,
-                                    readPositionVersion = readPositionVersion,
-                                )
-                            }
-                            available = true
-                        }
-                        if (positionReady && upContent && isScroll) {
-                            if (max(index - 3, 0) < durPageIndex) {
-                                callBack?.upContent(offset, false)
-                            }
-                        }
-                        callBack?.onLayoutPageCompleted(index, page)
+                        available = layoutCurrentChapterPage(
+                            book = book,
+                            textChapter = textChapter,
+                            contentToken = contentToken,
+                            page = page,
+                            offset = offset,
+                            upContent = upContent,
+                            shouldResetPageOffset = shouldResetPageOffset,
+                            readPositionVersion = readPositionVersion,
+                            available = available,
+                        )
                     }
                     ensureContentCurrent(book, contentToken)
                     finishPendingPdfJump(book, textChapter)
                     val restoredAnchor = resolvePendingHighlightAnchor(book, textChapter)
-                    if (upContent) {
-                        callBack?.upContent(
-                            offset,
-                            restoredAnchor || (!available && shouldResetPageOffset),
-                            readPositionVersion = readPositionVersion,
-                        )
-                    }
-                    curPageChanged(
-                        syncReadAloudFollow = BaseReadAloudService.shouldSyncSpeechNavigation(),
-                        updateReadAloud = updateReadAloud
+                    finishCurrentChapterLayout(
+                        offset = offset,
+                        resetPageOffset = restoredAnchor || (!available && shouldResetPageOffset),
+                        upContent = upContent,
+                        readPositionVersion = readPositionVersion,
+                        updateReadAloud = updateReadAloud,
                     )
-                    callBack?.contentLoadFinish()
                 }
 
                 -1 -> {
-                    withContext(Main) {
+                    val promotedSlot = withContext(Main) {
                         ensureContentCurrent(book, contentToken)
-                        prevTextChapter?.cancelLayout()
-                        prevTextChapter = textChapter
-                        observeHighlightRuleLayout(textChapter)
-                    }
-                    textChapter.layoutChannel.receiveAsFlow().collect { ensureContentCurrent(book, contentToken) }
-                    if (upContent) {
-                        callBack?.upContent(
-                            offset,
-                            shouldResetPageOffset,
-                            readPositionVersion = readPositionVersion,
+                        val slot = resolvePromotedChapterSlot(
+                            initialOffset = offset,
+                            currentOffset = chapter.index - durChapterIndex,
+                            hasCurrentChapter = curTextChapter != null,
                         )
+                        if (slot == 0) {
+                            curTextChapter = textChapter
+                            observeHighlightRuleLayout(textChapter)
+                            callBack?.upMenuView()
+                        } else {
+                            prevTextChapter?.cancelLayout()
+                            prevTextChapter = textChapter
+                            observeHighlightRuleLayout(textChapter)
+                        }
+                        slot
+                    }
+                    if (promotedSlot == 0) {
+                        var available = false
+                        for (page in textChapter.layoutChannel) {
+                            available = layoutCurrentChapterPage(
+                                book = book,
+                                textChapter = textChapter,
+                                contentToken = contentToken,
+                                page = page,
+                                offset = 0,
+                                upContent = upContent,
+                                shouldResetPageOffset = shouldResetPageOffset,
+                                readPositionVersion = readPositionVersion,
+                                available = available,
+                            )
+                        }
+                        ensureContentCurrent(book, contentToken)
+                        finishPendingPdfJump(book, textChapter)
+                        val restoredAnchor = resolvePendingHighlightAnchor(book, textChapter)
+                        finishCurrentChapterLayout(
+                            offset = 0,
+                            resetPageOffset = restoredAnchor || (!available && shouldResetPageOffset),
+                            upContent = upContent,
+                            readPositionVersion = readPositionVersion,
+                            updateReadAloud = updateReadAloud,
+                        )
+                    } else {
+                        textChapter.layoutChannel.receiveAsFlow()
+                            .collect { ensureContentCurrent(book, contentToken) }
+                        if (upContent) {
+                            callBack?.upContent(
+                                offset,
+                                shouldResetPageOffset,
+                                readPositionVersion = readPositionVersion,
+                            )
+                        }
                     }
                 }
 
                 1 -> {
                     withContext(Main) {
                         ensureContentCurrent(book, contentToken)
-                        nextTextChapter?.cancelLayout()
-                        nextTextChapter = textChapter
-                        observeHighlightRuleLayout(textChapter)
+                        val slot = resolvePromotedChapterSlot(
+                            initialOffset = offset,
+                            currentOffset = chapter.index - durChapterIndex,
+                            hasCurrentChapter = curTextChapter != null,
+                        )
+                        if (slot == 0) {
+                            curTextChapter = textChapter
+                            observeHighlightRuleLayout(textChapter)
+                            callBack?.upMenuView()
+                        } else {
+                            nextTextChapter?.cancelLayout()
+                            nextTextChapter = textChapter
+                            observeHighlightRuleLayout(textChapter)
+                        }
                     }
+                    var available = false
                     for (page in textChapter.layoutChannel) {
                         ensureContentCurrent(book, contentToken)
+                        if (curTextChapter === textChapter) {
+                            available = layoutCurrentChapterPage(
+                                book = book,
+                                textChapter = textChapter,
+                                contentToken = contentToken,
+                                page = page,
+                                offset = 0,
+                                upContent = upContent,
+                                shouldResetPageOffset = shouldResetPageOffset,
+                                readPositionVersion = readPositionVersion,
+                                available = available,
+                            )
+                            continue
+                        }
                         if (page.index > 1) {
                             continue
                         }
@@ -1785,6 +1939,18 @@ object ReadBook : CoroutineScope by MainScope() {
                             )
                         }
                     }
+                    if (curTextChapter === textChapter) {
+                        ensureContentCurrent(book, contentToken)
+                        finishPendingPdfJump(book, textChapter)
+                        val restoredAnchor = resolvePendingHighlightAnchor(book, textChapter)
+                        finishCurrentChapterLayout(
+                            offset = 0,
+                            resetPageOffset = restoredAnchor || (!available && shouldResetPageOffset),
+                            upContent = upContent,
+                            readPositionVersion = readPositionVersion,
+                            updateReadAloud = updateReadAloud,
+                        )
+                    }
                 }
             }
             publishTextChapterReady(book, textChapter, contentToken)
@@ -1795,6 +1961,69 @@ object ReadBook : CoroutineScope by MainScope() {
             AppLog.put("ChapterProvider ERROR", it)
             appCtx.toastOnUi("ChapterProvider ERROR:\n${it.stackTraceStr}")
         }
+    }
+
+    /**
+     * 消费当前章节排版完成的一页：恢复待处理的跳转位置、刷新当前页并通知布局进度。
+     * @return 当前位置是否已经恢复，后续页不再重复刷新视图
+     */
+    private suspend fun layoutCurrentChapterPage(
+        book: Book,
+        textChapter: TextChapter,
+        contentToken: ContentSaveToken,
+        page: TextPage,
+        offset: Int,
+        upContent: Boolean,
+        shouldResetPageOffset: Boolean,
+        readPositionVersion: Long?,
+        available: Boolean,
+    ): Boolean {
+        ensureContentCurrent(book, contentToken)
+        val index = page.index
+        val positionReady = resolvePendingPdfJump(book, textChapter, page) &&
+            resolvePendingHighlightJump(book, textChapter)
+        var positionAvailable = available
+        if (positionReady && !positionAvailable && page.containPos(durChapterPos)) {
+            if (upContent) {
+                callBack?.upContent(
+                    offset,
+                    shouldResetPageOffset,
+                    readPositionVersion = readPositionVersion,
+                )
+            }
+            positionAvailable = true
+        }
+        if (positionReady && upContent && isScroll) {
+            if (max(index - 3, 0) < durPageIndex) {
+                callBack?.upContent(offset, false)
+            }
+        }
+        callBack?.onLayoutPageCompleted(index, page)
+        return positionAvailable
+    }
+
+    /**
+     * 当前章节排版结束后的收尾：刷新视图、更新当前页并通知加载完成。
+     */
+    private suspend fun finishCurrentChapterLayout(
+        offset: Int,
+        resetPageOffset: Boolean,
+        upContent: Boolean,
+        readPositionVersion: Long?,
+        updateReadAloud: Boolean,
+    ) {
+        if (upContent) {
+            callBack?.upContent(
+                offset,
+                resetPageOffset,
+                readPositionVersion = readPositionVersion,
+            )
+        }
+        curPageChanged(
+            syncReadAloudFollow = BaseReadAloudService.shouldSyncSpeechNavigation(),
+            updateReadAloud = updateReadAloud
+        )
+        callBack?.contentLoadFinish()
     }
 
     private suspend fun publishTextChapterReady(

@@ -1,10 +1,12 @@
 package io.legado.app.inkpaper.ui.sources
 
 import android.content.Context
+import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppPattern
+import io.legado.app.constant.EventBus
 import io.legado.app.data.appDb
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.BookSourceCheckState
@@ -18,8 +20,10 @@ import io.legado.app.help.http.text
 import io.legado.app.help.source.SourceHelp
 import io.legado.app.inkpaper.source.InkRuleSubSync
 import io.legado.app.model.CheckSource
+import io.legado.app.model.Debug
 import io.legado.app.ui.association.BookSourceImportJson
 import io.legado.app.ui.association.parseBookSourceJson
+import io.legado.app.utils.eventObservable
 import io.legado.app.utils.isAbsUrl
 import io.legado.app.utils.splitNotBlank
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +56,43 @@ class InkBookSourcesViewModel : ViewModel() {
 
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+
+    private val _isCheckingSources = MutableStateFlow(Debug.isChecking)
+    val isCheckingSources: StateFlow<Boolean> = _isCheckingSources.asStateFlow()
+    private var activeCheckSessionId: Long? = Debug.currentCheckSession()
+
+    private val checkSourceObserver = Observer<Pair<Long, String>> { (sessionId, msg) ->
+        if ((activeCheckSessionId == null || activeCheckSessionId == sessionId) &&
+            Debug.isChecking(sessionId)
+        ) {
+            activeCheckSessionId = sessionId
+            _isCheckingSources.value = true
+            _statusMessage.value = "校验中：$msg"
+        }
+    }
+
+    private val checkSourceDoneObserver = Observer<Long> { sessionId ->
+        if (activeCheckSessionId == null || activeCheckSessionId == sessionId) {
+            activeCheckSessionId = null
+            _isCheckingSources.value = false
+            _statusMessage.value = "书源校验已完成（可点击右上角···禁用失效书源）"
+        }
+    }
+
+    init {
+        eventObservable<Pair<Long, String>>(EventBus.CHECK_SOURCE)
+            .observeForever(checkSourceObserver)
+        eventObservable<Long>(EventBus.CHECK_SOURCE_DONE)
+            .observeForever(checkSourceDoneObserver)
+    }
+
+    override fun onCleared() {
+        eventObservable<Pair<Long, String>>(EventBus.CHECK_SOURCE)
+            .removeObserver(checkSourceObserver)
+        eventObservable<Long>(EventBus.CHECK_SOURCE_DONE)
+            .removeObserver(checkSourceDoneObserver)
+        super.onCleared()
+    }
 
     val subscriptions: StateFlow<List<RuleSub>> = appDb.ruleSubDao.flowAll()
         .map { list -> list.filter { it.type == 0 } }
@@ -148,14 +189,38 @@ class InkBookSourcesViewModel : ViewModel() {
             _statusMessage.value = "当前列表没有可校验的书源"
             return
         }
+        val sessionId = Debug.tryStartCheckSession()
+        if (sessionId == null) {
+            if (Debug.isChecking) {
+                CheckSource.resume(context)
+                activeCheckSessionId = Debug.currentCheckSession()
+                _isCheckingSources.value = true
+                _statusMessage.value = "已有书源在校验中，可在通知栏查看进度"
+            } else {
+                _statusMessage.value = "书源调试通道占用中，请稍后重试"
+            }
+            return
+        }
+        activeCheckSessionId = sessionId
+        _isCheckingSources.value = true
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                CheckSource.start(context, targets, System.currentTimeMillis())
+                CheckSource.start(context, targets, sessionId)
             }.onSuccess {
                 _statusMessage.value = "已启动 ${targets.size} 个书源校验，可在通知栏查看进度"
             }.onFailure { err ->
+                _isCheckingSources.value = false
+                activeCheckSessionId = null
                 _statusMessage.value = "启动校验失败：${err.localizedMessage ?: "未知错误"}"
             }
+        }
+    }
+
+    fun stopChecking(context: Context) {
+        val sessionId = activeCheckSessionId ?: Debug.currentCheckSession()
+        if (sessionId != null) {
+            CheckSource.stop(context, sessionId)
+            _statusMessage.value = "正在停止书源校验..."
         }
     }
 

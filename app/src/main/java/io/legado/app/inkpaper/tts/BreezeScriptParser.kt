@@ -25,15 +25,19 @@ object BreezeScriptParser {
     )
 
     private val femaleCues = listOf(
-        "她", "少女", "女子", "姑娘", "妇人", "美妇", "师姐", "师妹", "公主", "小姐", "娘", "妈", "姐", "女帝", "仙子", "丫鬟",
+        "她", "少女", "女子", "姑娘", "妇人", "美妇", "师姐", "师妹", "公主", "小姐", "老娘", "娘子", "御姐", "姐姐", "大姐",
+        "妈", "女帝", "仙子", "丫鬟",
     )
     private val maleCues = listOf(
         "他", "少年", "青年", "男子", "大汉", "壮汉", "老夫", "师兄", "师弟", "公子", "少爷", "爹", "爸", "哥", "老者", "长老",
     )
     private val elderCues = listOf("老者", "老人", "老道", "老妪", "长老", "老夫", "老太", "太奶", "老爷子")
+    private val objectPronounCuePattern = Regex(
+        """(?:看|望|向|对|朝|给|把|被|同|和|跟|替|冲|问|答)(?:了|过|着)?\s*(?:她|他)""",
+    )
 
     private val speechVerbsPattern = Regex(
-        """([\u4e00-\u9fa5]{1,8}?)(?:缓缓|轻轻|淡淡|冷冷|沉声|低声|大声|怒声|笑着|冷笑|嗤笑|咬牙|忍不住|突然|连忙|忙)?(?:说道|笑道|怒道|叹道|喝道|问道|答道|低声道|沉声道|冷笑道|嗤笑道|淡淡道|轻声道|朗声道|高声道|开口道|喊道|叫道|叹了口气|冷笑一声|嗤笑一声|微微一笑|叹息道|叹息|道|说|问|喊|喝)"""
+        """([\u4e00-\u9fa5]{1,8}?)(?:缓缓|轻轻|淡淡|冷冷|沉声|低声|大声|怒声|笑着|冷笑|嗤笑|咬牙|忍不住|突然|连忙|忙)?(?:说道|笑道|怒道|叹道|喝道|问道|答道|低声道|沉声道|冷笑道|嗤笑道|淡淡道|轻声道|朗声道|高声道|开口道|回道|回答|反问|追问|轻语|低语|喃喃道|冷哼道|沉吟道|喊道|叫道|叹了口气|冷笑一声|嗤笑一声|微微一笑|叹息道|叹息|道|说|问|喊|喝)"""
     )
 
     private data class EmotionCue(
@@ -142,7 +146,7 @@ object BreezeScriptParser {
             }
 
             val innerStart = span.openIndex + 1
-            val innerEnd = span.closeIndex
+            val innerEnd = span.innerEnd
             if (innerEnd > innerStart) {
                 val innerText = rawText.substring(innerStart, innerEnd)
                 if (innerText.isNotBlank() && !silentRegex.matches(innerText)) {
@@ -151,8 +155,8 @@ object BreezeScriptParser {
                         span.openIndex,
                     )
                     val afterContext = rawText.substring(
-                        (span.closeIndex + 1).coerceAtMost(rawText.length),
-                        (span.closeIndex + 26).coerceAtMost(rawText.length),
+                        span.closeEndExclusive.coerceAtMost(rawText.length),
+                        (span.closeEndExclusive + 25).coerceAtMost(rawText.length),
                     )
                     val contextWindow = "$beforeContext $afterContext"
                     val (speaker, gender, age) = inferSpeakerAndTraits(
@@ -186,7 +190,7 @@ object BreezeScriptParser {
                             listOf(
                                 only.copy(
                                     charOffsetInParagraph = span.openIndex,
-                                    charLength = span.closeIndex + 1 - span.openIndex,
+                                    charLength = span.closeEndExclusive - span.openIndex,
                                     text = spokenText,
                                 ),
                             )
@@ -208,7 +212,7 @@ object BreezeScriptParser {
                                     }
 
                                     lastIndex -> chunk.copy(
-                                        charLength = (span.closeIndex + 1) - chunk.charOffsetInParagraph,
+                                        charLength = span.closeEndExclusive - chunk.charOffsetInParagraph,
                                     )
 
                                     else -> chunk
@@ -219,7 +223,7 @@ object BreezeScriptParser {
                     }
                 }
             }
-            cursor = (span.closeIndex + 1).coerceAtMost(rawText.length)
+            cursor = span.closeEndExclusive.coerceAtMost(rawText.length)
         }
 
         if (cursor < rawText.length) {
@@ -241,7 +245,15 @@ object BreezeScriptParser {
         return result
     }
 
-    private data class QuoteSpan(val openIndex: Int, val closeIndex: Int)
+    private data class QuoteSpan(
+        val openIndex: Int,
+        val innerEnd: Int,
+        val closeEndExclusive: Int,
+    )
+
+    private val unclosedQuotePrefixPattern = Regex(
+        """(?:说道|问道|答道|回道|回答|笑道|怒道|叹道|喝道|喊道|叫道|低声道|沉声道|冷笑道|嗤笑道|淡淡道|开口道|问|说|答|道|喊|喝)$"""
+    )
 
     private fun findQuoteSpans(text: String): List<QuoteSpan> {
         val spans = ArrayList<QuoteSpan>()
@@ -252,9 +264,25 @@ object BreezeScriptParser {
             if (closing != null) {
                 val closeIdx = text.indexOf(closing, i + 1)
                 if (closeIdx > i + 1) {
-                    spans.add(QuoteSpan(i, closeIdx))
+                    spans.add(QuoteSpan(i, closeIdx, closeIdx + 1))
                     i = closeIdx + 1
                     continue
+                }
+                if (closeIdx < 0) {
+                    val rest = text.substring(i + 1)
+                    val prefix = text.substring(0, i).trimEnd()
+                    val hasAnotherOpenQuote = openQuoteMap.keys.any { rest.contains(it) }
+                    val prefixSuggestsDialogue = prefix.isNotEmpty() &&
+                        (prefix.endsWith("：") || prefix.endsWith(":") ||
+                            unclosedQuotePrefixPattern.containsMatchIn(prefix))
+                    if (!hasAnotherOpenQuote &&
+                        prefixSuggestsDialogue &&
+                        rest.isNotBlank() &&
+                        !silentRegex.matches(rest)
+                    ) {
+                        spans.add(QuoteSpan(i, text.length, text.length))
+                        break
+                    }
                 }
             }
             i++
@@ -288,14 +316,59 @@ object BreezeScriptParser {
             }
         }
 
-        val combined = "$beforeContext $afterContext"
-        val age = if (elderCues.any { combined.contains(it) }) "elder" else "adult"
-        val gender = when {
-            femaleCues.any { combined.contains(it) } -> "F"
-            maleCues.any { combined.contains(it) } -> "M"
-            else -> "U"
+        // Before-quote cues bind to the closest preceding mention; an object pronoun
+        // introduced by a verb/preposition belongs to the addressee, not the speaker.
+        val beforeGender = inferGenderFromContext(
+            context = beforeContext,
+            nearestAtEnd = true,
+            ignoreObjectPronouns = detectedSpeaker != "人物对白",
+        )
+        val gender = if (beforeGender != "U") {
+            beforeGender
+        } else {
+            inferGenderFromContext(
+                context = afterContext,
+                nearestAtEnd = false,
+                ignoreObjectPronouns = false,
+            )
+        }
+        val age = if (elderCues.any { beforeContext.contains(it) }) {
+            "elder"
+        } else if (elderCues.any { afterContext.contains(it) }) {
+            "elder"
+        } else {
+            "adult"
         }
         return Triple(detectedSpeaker, gender, age)
+    }
+
+    private fun inferGenderFromContext(
+        context: String,
+        nearestAtEnd: Boolean,
+        ignoreObjectPronouns: Boolean,
+    ): String {
+        if (context.isBlank()) return "U"
+        val text = if (ignoreObjectPronouns) {
+            objectPronounCuePattern.replace(context, " ")
+        } else {
+            context
+        }
+        var bestIndex = if (nearestAtEnd) -1 else Int.MAX_VALUE
+        var gender = "U"
+        fun consider(cues: List<String>, cueGender: String) {
+            for (cue in cues) {
+                val index = if (nearestAtEnd) text.lastIndexOf(cue) else text.indexOf(cue)
+                if (index < 0) continue
+                val closer = if (nearestAtEnd) index > bestIndex else index < bestIndex
+                if (gender == "U" || closer) {
+                    bestIndex = index
+                    gender = cueGender
+                }
+            }
+        }
+        consider(femaleCues, "F")
+        consider(maleCues, "M")
+        return gender
     }
 
     private fun inferEmotionCue(context: String): EmotionCue? {

@@ -102,7 +102,20 @@ object BreezeApiClient {
             val description = descParts.joinToString(" · ")
             val voiceType = obj.str("voice_type").ifBlank { obj.str("category").ifBlank { "default" } }
             val previewUrl = obj.str("preview_url").ifBlank { null }
-            val (gender, ageGroup, archetype) = classifyVoice(name, description)
+            val (inferredGender, inferredAge, inferredArchetype) = classifyVoice(name, description)
+            val explicitGender = obj.str("gender")
+                .ifBlank { obj.str("gender_hint") }
+                .ifBlank { obj.str("genderHint") }
+            val explicitAge = obj.str("age")
+                .ifBlank { obj.str("ageGroup") }
+                .ifBlank { obj.str("age_group") }
+            val gender = normalizeGender(explicitGender) ?: inferredGender
+            val ageGroup = normalizeAge(explicitAge) ?: inferredAge
+            val archetype = archetypeFor(
+                gender = gender,
+                ageGroup = ageGroup,
+                isNarrator = inferredArchetype == BreezeVoiceArchetype.NARRATOR,
+            )
             profiles.add(
                 BreezeVoiceProfile(
                     voiceId = voiceId,
@@ -139,16 +152,46 @@ object BreezeApiClient {
         return dialectKeywords.any { combined.contains(it) }
     }
 
+    private val femaleEnglishRegex = Regex("""\b(?:female|woman|girl|lady)\b""", RegexOption.IGNORE_CASE)
+    private val maleEnglishRegex = Regex("""\b(?:male|man|boy|gentleman)\b""", RegexOption.IGNORE_CASE)
+
+    private fun normalizeGender(raw: String): String? = when (raw.trim().lowercase()) {
+        "m", "male", "man", "男", "男声", "男性" -> "M"
+        "f", "female", "woman", "女", "女声", "女性" -> "F"
+        "u", "unknown", "neutral", "中性" -> "U"
+        else -> null
+    }
+
+    private fun normalizeAge(raw: String): String? = when (raw.trim().lowercase()) {
+        "elder", "old", "senior", "老年", "长者", "老人" -> "elder"
+        "youth", "young", "teen", "少年", "青年", "少女" -> "youth"
+        "adult", "mature", "成年", "中年" -> "adult"
+        else -> null
+    }
+
+    private fun archetypeFor(
+        gender: String,
+        ageGroup: String,
+        isNarrator: Boolean,
+    ): BreezeVoiceArchetype = when {
+        isNarrator -> BreezeVoiceArchetype.NARRATOR
+        ageGroup == "elder" -> BreezeVoiceArchetype.ELDER
+        gender == "F" && ageGroup == "youth" -> BreezeVoiceArchetype.YOUTH_FEMALE
+        gender == "F" -> BreezeVoiceArchetype.MATURE_FEMALE
+        gender == "M" && ageGroup == "youth" -> BreezeVoiceArchetype.YOUTH_MALE
+        gender == "M" -> BreezeVoiceArchetype.MATURE_MALE
+        else -> BreezeVoiceArchetype.GENERAL
+    }
+
     internal fun classifyVoice(name: String, description: String): Triple<String, String, BreezeVoiceArchetype> {
         val text = "$name $description".lowercase()
         val isFemale = listOf(
-            "女声", "女性", "少女", "御姐", "小姐", "女侠", "姑娘", "妇人", "娘", "姐儿", "姐",
-            "female", "woman", "girl", "lady",
-        ).any { text.contains(it) }
+            "女声", "女性", "少女", "御姐", "小姐", "女侠", "姑娘", "妇人", "姐儿",
+            "老娘", "娘子", "猫娘", "师姐", "姐姐", "大姐",
+        ).any { text.contains(it) } || femaleEnglishRegex.containsMatchIn(text)
         val isMale = listOf(
             "男声", "男性", "少年", "大叔", "先生", "老爸", "老叟", "书生", "老者", "男主",
-            "male", "man", "boy", "gentleman",
-        ).any { text.contains(it) }
+        ).any { text.contains(it) } || maleEnglishRegex.containsMatchIn(text)
         val isElder = listOf(
             "elder", "old", "senior", "grand", "老者", "老人", "沧桑", "长老", "老叟",
             "七十", "七十一", "七十二", "六十", "六十六", "五十八", "五十", "微哑", "稍哑",
@@ -171,15 +214,7 @@ object BreezeApiClient {
             isYouth -> "youth"
             else -> "adult"
         }
-        val archetype = when {
-            isNarrator -> BreezeVoiceArchetype.NARRATOR
-            isElder -> BreezeVoiceArchetype.ELDER
-            gender == "F" && isYouth -> BreezeVoiceArchetype.YOUTH_FEMALE
-            gender == "F" -> BreezeVoiceArchetype.MATURE_FEMALE
-            gender == "M" && isYouth -> BreezeVoiceArchetype.YOUTH_MALE
-            gender == "M" -> BreezeVoiceArchetype.MATURE_MALE
-            else -> BreezeVoiceArchetype.GENERAL
-        }
+        val archetype = archetypeFor(gender, ageGroup, isNarrator)
         return Triple(gender, ageGroup, archetype)
     }
 

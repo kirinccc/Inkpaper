@@ -73,6 +73,9 @@ internal object ReviewColumnGeometry {
     }
 }
 
+internal fun resolveTitleTextSizeSp(textSize: Int, titleSizeOffset: Int): Float =
+    (textSize + titleSizeOffset).coerceAtLeast(1).toFloat()
+
 /**
  * 解析内容生成章节和页面
  */
@@ -701,7 +704,10 @@ object ChapterProvider {
         tPaint.color = ReadBookConfig.titleTextColor
         tPaint.letterSpacing = ReadBookConfig.letterSpacing
         tPaint.typeface = titleFont
-        tPaint.textSize = with(ReadBookConfig) { textSize + titleSize }.toFloat().spToPx()
+        tPaint.textSize = resolveTitleTextSizeSp(
+            ReadBookConfig.textSize,
+            ReadBookConfig.titleSize
+        ).spToPx()
         tPaint.isAntiAlias = true
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q && AppConfig.optimizeRender) {
             tPaint.isLinearText = true

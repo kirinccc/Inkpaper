@@ -7,9 +7,30 @@ import io.legado.app.ui.book.read.page.api.PageFactory
 import io.legado.app.ui.book.read.page.entities.TextPage
 import splitties.init.appCtx
 
-class TextPageFactory(dataSource: DataSource) : PageFactory<TextPage>(dataSource) {
+class TextPageFactory(
+    dataSource: DataSource,
+    private val ensureAdjacentChapterAction: (Int) -> Unit = { offset ->
+        ReadBook.ensureAdjacentChapterLoaded(offset)
+    },
+) : PageFactory<TextPage>(dataSource) {
 
-    private val keepSwipeTip = appCtx.getString(R.string.keep_swipe_tip)
+    private var moveToNextChapterAction: (Boolean) -> Unit = { upContent ->
+        ReadBook.moveToNextChapter(upContent, false)
+    }
+    private var setPageIndexAction: (Int) -> Unit = { index ->
+        ReadBook.setPageIndex(index)
+    }
+
+    internal constructor(
+        dataSource: DataSource,
+        moveToNextChapterAction: (Boolean) -> Unit,
+        setPageIndexAction: (Int) -> Unit,
+    ) : this(dataSource) {
+        this.moveToNextChapterAction = moveToNextChapterAction
+        this.setPageIndexAction = setPageIndexAction
+    }
+
+    private val keepSwipeTip by lazy { appCtx.getString(R.string.keep_swipe_tip) }
     var isRefreshingResources = false
     private val message: String?
         get() = if (isRefreshingResources) appCtx.getString(R.string.data_loading) else ReadBook.msg
@@ -27,6 +48,26 @@ class TextPageFactory(dataSource: DataSource) : PageFactory<TextPage>(dataSource
     override fun hasNextPlus(): Boolean = with(dataSource) {
         if (isRefreshingResources) return@with false
         return hasNextChapter() || pageIndex < (currentChapter?.pageSize ?: 1) - 2
+    }
+
+    fun hasCurrentChapter(): Boolean = dataSource.currentChapter != null
+
+    /**
+     * 滚动模式下靠近章节边界时检查邻章是否缺失，缺失则补发加载。
+     */
+    fun ensureAdjacentLoadedForScroll() {
+        if (!dataSource.isScroll) return
+        if (dataSource.hasNextChapter() && dataSource.nextChapter == null &&
+            (dataSource.currentChapter == null ||
+                dataSource.pageIndex >= (dataSource.currentChapter?.pageSize ?: 1) - 2)
+        ) {
+            ensureAdjacentChapterAction(1)
+        }
+        if (dataSource.hasPrevChapter() && dataSource.prevChapter == null &&
+            dataSource.pageIndex <= 1
+        ) {
+            ensureAdjacentChapterAction(-1)
+        }
     }
 
     override fun moveToFirst() {
@@ -48,15 +89,15 @@ class TextPageFactory(dataSource: DataSource) : PageFactory<TextPage>(dataSource
         return if (hasNext()) {
             val pageIndex = pageIndex
             if (currentChapter == null || currentChapter?.isLastIndex(pageIndex) == true) {
-                if ((currentChapter == null || isScroll) && nextChapter == null) {
+                if (currentChapter == null && nextChapter == null) {
                     return@with false
                 }
-                ReadBook.moveToNextChapter(upContent, false)
+                moveToNextChapterAction(upContent)
             } else {
                 if (pageIndex < 0 || currentChapter?.isLastIndexCurrent(pageIndex) == true) {
                     return@with false
                 }
-                ReadBook.setPageIndex(pageIndex.plus(1))
+                setPageIndexAction(pageIndex.plus(1))
             }
             if (upContent) upContent(resetPageOffset = false)
             true

@@ -553,7 +553,7 @@ class BreezeCastStore(
         saveBookCastLocked(bookUrl, entries)
     }
 
-    fun buildCastingRosterForPrompt(narratorId: String): String = synchronized(lock) {
+    fun buildCastingRosterForPrompt(narratorId: String, bookUrl: String = ""): String = synchronized(lock) {
         val catalog = getVoiceCatalog()
         if (catalog.isEmpty()) return ""
         val pool = catalog.filter { it.voiceId != narratorId }.ifEmpty { catalog }
@@ -565,9 +565,24 @@ class BreezeCastStore(
         )
         val males = sortedPool.filter { it.gender == "M" }
         val maleSelected = (males.filter { it.ageGroup == "elder" }.take(2) +
-            males.filter { it.ageGroup != "elder" }.take(6)).distinctBy { it.voiceId }.take(8)
-        val femaleSelected = sortedPool.filter { it.gender == "F" }.take(8)
+            males.filter { it.ageGroup != "elder" }.take(8))
+            .distinctBy { it.voiceId }
+            .take(10)
+        val females = sortedPool.filter { it.gender == "F" }
+        val femaleSelected = (females.filter { it.ageGroup == "elder" }.take(2) +
+            females.filter { it.ageGroup != "elder" }.take(8))
+            .distinctBy { it.voiceId }
+            .take(10)
         val neutralSelected = sortedPool.filter { it.gender == "U" }.take(2)
+
+        val usedByVoice: Map<String, List<String>> = if (bookUrl.isNotBlank()) {
+            loadBookCastLocked(bookUrl)
+                .filter { it.voiceId.isNotBlank() }
+                .groupBy { it.voiceId }
+                .mapValues { (_, entries) -> entries.map { it.name }.distinct() }
+        } else {
+            emptyMap()
+        }
 
         return (maleSelected + femaleSelected + neutralSelected).joinToString("\n") { v ->
             val genderLabel = when (v.gender) {
@@ -576,7 +591,13 @@ class BreezeCastStore(
                 else -> "中性"
             }
             val desc = v.description.replace('\n', ' ').take(48)
-            "- ${v.voiceId} | $genderLabel | ${v.name}：$desc"
+            val usedNames = usedByVoice[v.voiceId].orEmpty()
+            val usedSuffix = if (usedNames.isNotEmpty()) {
+                " [已用: ${usedNames.joinToString("、")}]"
+            } else {
+                ""
+            }
+            "- ${v.voiceId} | $genderLabel | ${v.name}：$desc$usedSuffix"
         }
     }
 
@@ -602,7 +623,14 @@ class BreezeCastStore(
             }
             if (idx >= 0) {
                 val existing = entries[idx]
-                val nextGender = if (existing.gender == "U" && hint.gender != "U") hint.gender else existing.gender
+                val nextGender = when {
+                    !existing.lockedByUser &&
+                        existing.lineCount <= 2 &&
+                        hint.gender in setOf("M", "F") &&
+                        hint.gender != existing.gender -> hint.gender
+                    existing.gender == "U" && hint.gender != "U" -> hint.gender
+                    else -> existing.gender
+                }
                 val nextAge = if (existing.ageGroup == "adult" && hint.ageGroup != "adult") hint.ageGroup else existing.ageGroup
                 val nextPersona = existing.persona.ifBlank { hint.persona }
                 val nextLastSeen = if (chapterIndex >= 0) {
@@ -614,9 +642,14 @@ class BreezeCastStore(
                 val currentGenderMismatch = nextGender != "U" &&
                     currentVoiceProfile != null &&
                     currentVoiceProfile.gender != nextGender
+                val hasUsableVoice = existing.voiceId.isNotBlank() &&
+                    existing.voiceId != narratorId &&
+                    (catalog.isEmpty() || currentVoiceProfile != null) &&
+                    !currentGenderMismatch
                 val nextVoiceId = when {
-                    !existing.lockedByUser && validPreferred != null && existing.voiceId != validPreferred -> validPreferred
-                    !existing.lockedByUser && currentGenderMismatch -> pickVoiceFromCatalog(
+                    existing.lockedByUser -> existing.voiceId
+                    hasUsableVoice -> existing.voiceId
+                    else -> validPreferred ?: pickVoiceFromCatalog(
                         catalog = catalog,
                         usedEntries = entries,
                         gender = nextGender,
@@ -627,7 +660,6 @@ class BreezeCastStore(
                         defaultElderId = defaultElderId,
                         persona = nextPersona,
                     )
-                    else -> existing.voiceId
                 }
                 if (nextGender != existing.gender ||
                     nextAge != existing.ageGroup ||
@@ -747,7 +779,7 @@ class BreezeCastStore(
                     }
                 }
             }
-            score -= (usageCounts[voice.voiceId] ?: 0) * 12
+            score -= (usageCounts[voice.voiceId] ?: 0) * 25
             score
         }
         return best?.voiceId ?: routeGenericVoice(
@@ -769,6 +801,7 @@ class BreezeCastStore(
 
         private val SPEECH_VERB_SUFFIXES = listOf(
             "说道", "笑道", "怒道", "叹道", "喝道", "问道", "答道", "冷笑", "开口", "低语", "喃喃",
+            "回道", "回答", "反问", "追问", "轻语", "冷哼", "沉吟",
         )
 
         private val NON_NAME_FRAGMENTS = listOf(

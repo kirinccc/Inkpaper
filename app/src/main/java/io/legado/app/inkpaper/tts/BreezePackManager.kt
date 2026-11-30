@@ -138,11 +138,15 @@ object BreezePackManager {
                 if (store.hasValidPack(bookHash, digestResult.contentDigest)) {
                     skipped++
                 } else {
+                    // Only the first submitted chapter carries the full cast; later ones pass
+                    // just user-locked entries so a stale unlocked snapshot cannot overwrite
+                    // cast state already advanced on the Studio side.
+                    val chapterCast = if (submitted == 0) cast else cast.filter { it.lockedByUser }
                     BreezeStudioClient.submitChapters(
                         bookUrl = book.bookUrl,
                         bookHash = bookHash,
                         bookTitle = book.name,
-                        cast = cast,
+                        cast = chapterCast,
                         chapters = listOf(
                             StudioChapterSubmitPayload(
                                 chapterIndex = chapter.index,

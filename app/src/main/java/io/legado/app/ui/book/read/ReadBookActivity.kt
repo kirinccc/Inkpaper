@@ -3518,6 +3518,8 @@ class ReadBookActivity : BaseReadBookActivity(),
             isNight = isNightNow,
             brightnessAuto = getPrefBoolean("brightnessAuto", true),
             brightness = (AppConfig.readBrightness / 255f).coerceIn(0.01f, 1f),
+            pageAnim = ReadBook.pageAnim(),
+            paragraphMode = paragraphModeActive,
             showQuickSettings = if (visible) current.showQuickSettings else false,
             showMoreActions = if (visible) current.showMoreActions else false,
             showTocSheet = if (visible) current.showTocSheet else false,
@@ -3728,6 +3730,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         override fun onParagraphModeChanged(enabled: Boolean) {
             putPrefBoolean(PreferKey.paragraphReadMode, enabled)
             updateParagraphMode()
+            inkOverlayState.value = inkOverlayState.value.copy(paragraphMode = paragraphModeActive)
         }
 
         override fun onOpenLegacyMoreConfig() {
@@ -3754,10 +3757,28 @@ class ReadBookActivity : BaseReadBookActivity(),
         }
 
         override fun onPageAnimChanged(anim: Int) {
+            val change = resolvePageAnimChange(
+                requestedPageAnim = anim,
+                paragraphReadMode = AppConfig.paragraphReadMode,
+                paragraphModeActive = paragraphModeActive,
+            )
+            if (change.exitParagraphMode) {
+                putPrefBoolean(PreferKey.paragraphReadMode, false)
+                updateParagraphMode()
+            }
+            ReadBook.book?.setPageAnim(-1)
+            ReadBook.book?.let { book ->
+                lifecycleScope.launch(IO) { book.update() }
+            }
             ReadBookConfig.pageAnim = anim
             ReadBookConfig.save()
             binding.readView.upPageAnim()
+            ReadBook.loadContent(false)
             postEvent(EventBus.UP_CONFIG, arrayListOf(3))
+            inkOverlayState.value = inkOverlayState.value.copy(
+                pageAnim = ReadBook.pageAnim(),
+                paragraphMode = paragraphModeActive,
+            )
         }
 
         override fun onBrightnessChanged(auto: Boolean, value: Float) {
@@ -3789,6 +3810,25 @@ class ReadBookActivity : BaseReadBookActivity(),
 internal fun visibleHighlightStyle(style: HighlightStyle?): HighlightStyle {
     return style?.takeUnless { it.isEmpty } ?: HighlightStyles.presets.first()
 }
+
+/** 切换翻页方式时应执行的动作 */
+internal data class PageAnimChange(
+    val pageAnim: Int,
+    val exitParagraphMode: Boolean,
+)
+
+/**
+ * 切换翻页方式时，若段落阅读模式已开启或正在生效，需要先退出段落模式，
+ * 让正文阅读视图恢复可见并重新接管手势与翻页动画。
+ */
+internal fun resolvePageAnimChange(
+    requestedPageAnim: Int,
+    paragraphReadMode: Boolean,
+    paragraphModeActive: Boolean,
+): PageAnimChange = PageAnimChange(
+    pageAnim = requestedPageAnim,
+    exitParagraphMode = paragraphReadMode || paragraphModeActive,
+)
 
 /**
  * 文字选择光标的位置换算

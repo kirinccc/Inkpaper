@@ -44,6 +44,45 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
+ * 滚动跨章时对 pageOffset 的单步处理结果。
+ * stop 为 true 表示本次边界处理已结束，应退出有界循环。
+ */
+internal data class ScrollBoundaryStep(
+    val pageOffset: Int,
+    val abortAnim: Boolean,
+    val stop: Boolean,
+)
+
+/**
+ * 向上（上一章）跨页的一步。上一章尚在加载时归零，避免在加载页上继续越界。
+ */
+internal fun resolvePrevChapterScrollBoundary(
+    pageOffset: Int,
+    movedToPrev: Boolean,
+    hasCurrentChapter: Boolean,
+    pageHeight: Int,
+): ScrollBoundaryStep = when {
+    !movedToPrev || !hasCurrentChapter -> ScrollBoundaryStep(0, true, true)
+    pageHeight > 0 -> ScrollBoundaryStep(pageOffset - pageHeight, false, false)
+    else -> ScrollBoundaryStep(0, false, true)
+}
+
+/**
+ * 向下（下一章）跨页的一步。短页或加载页高度无效时归零，防止负偏移越界。
+ */
+internal fun resolveNextChapterScrollBoundary(
+    pageOffset: Int,
+    pageHeight: Int,
+    movedToNext: Boolean,
+    hasCurrentChapter: Boolean,
+): ScrollBoundaryStep = when {
+    !movedToNext -> ScrollBoundaryStep(-pageHeight, true, true)
+    !hasCurrentChapter -> ScrollBoundaryStep(0, true, true)
+    pageHeight > 0 -> ScrollBoundaryStep(pageOffset + pageHeight, false, false)
+    else -> ScrollBoundaryStep(0, false, true)
+}
+
+/**
  * 阅读内容视图
  */
 class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
@@ -203,6 +242,9 @@ class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, at
      */
     fun scroll(mOffset: Int) {
         if (pageFactory.isRefreshingResources) return
+        if (callBack.isScroll) {
+            pageFactory.ensureAdjacentLoadedForScroll()
+        }
         cancelHighlightTap()
         val previousOffset = pageOffset
         val previousPage = textPage
@@ -210,7 +252,10 @@ class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, at
         if (longScreenshot) {
             scrollY += -mOffset
         }
-        if (!pageFactory.hasPrev() && pageOffset > 0) {
+        if (!pageFactory.hasCurrentChapter() && pageOffset < 0) {
+            pageOffset = 0
+            pageDelegate?.abortAnim()
+        } else if (!pageFactory.hasPrev() && pageOffset > 0) {
             pageOffset = 0
             pageDelegate?.abortAnim()
         } else if (!pageFactory.hasNext()
@@ -221,19 +266,32 @@ class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, at
             pageOffset = min(0, offset)
             pageDelegate?.abortAnim()
         } else if (pageOffset > 0) {
-            if (pageFactory.moveToPrev(true)) {
-                pageOffset -= textPage.height.toInt()
-            } else {
-                pageOffset = 0
-                pageDelegate?.abortAnim()
+            var guard = 0
+            while (pageOffset > 0 && guard++ < 8) {
+                val moved = pageFactory.moveToPrev(true)
+                val step = resolvePrevChapterScrollBoundary(
+                    pageOffset = pageOffset,
+                    movedToPrev = moved,
+                    hasCurrentChapter = pageFactory.hasCurrentChapter(),
+                    pageHeight = textPage.height.toInt(),
+                )
+                pageOffset = step.pageOffset
+                if (step.abortAnim) pageDelegate?.abortAnim()
+                if (step.stop) break
             }
         } else if (pageOffset < -textPage.height) {
-            val height = textPage.height
-            if (pageFactory.moveToNext(upContent = true)) {
-                pageOffset += height.toInt()
-            } else {
-                pageOffset = -height.toInt()
-                pageDelegate?.abortAnim()
+            var guard = 0
+            while (pageOffset < -textPage.height && guard++ < 8) {
+                val height = textPage.height.toInt()
+                val step = resolveNextChapterScrollBoundary(
+                    pageOffset = pageOffset,
+                    pageHeight = height,
+                    movedToNext = pageFactory.moveToNext(upContent = true),
+                    hasCurrentChapter = pageFactory.hasCurrentChapter(),
+                )
+                pageOffset = step.pageOffset
+                if (step.abortAnim) pageDelegate?.abortAnim()
+                if (step.stop) break
             }
         }
         val moved = if (textPage === previousPage) pageOffset - previousOffset else mOffset

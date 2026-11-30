@@ -110,22 +110,25 @@ class BreezeAiDirector(
             currentCoroutineContext().ensureActive()
             val knownNames = BreezeCastStore.instance.getBookCast(bookUrl)
                 .take(24)
-                .map { "${it.name}(${it.gender}/${it.ageGroup})" }
+                .map { entry ->
+                    buildString {
+                        append(entry.name)
+                        append('(')
+                        append(entry.gender).append('/').append(entry.ageGroup)
+                        if (entry.persona.isNotBlank()) append('/').append(entry.persona)
+                        if (entry.voiceId.isNotBlank()) append("/已绑:").append(entry.voiceId)
+                        if (entry.aliases.isNotEmpty()) {
+                            append("，别名:").append(entry.aliases.joinToString("、"))
+                        }
+                        append(')')
+                    }
+                }
             val result = runCatching {
-                callLlmForBatch(batch.promptText, knownNames)
+                callLlmForBatch(batch.promptText, knownNames, bookUrl)
             }.getOrNull().orEmpty()
 
             if (result.isNotEmpty()) {
-                val hints = result.mapNotNull { attr ->
-                    val clean = BreezeCastStore.sanitizeCharacterName(attr.speaker) ?: return@mapNotNull null
-                    AiCharacterHint(
-                        name = clean,
-                        gender = attr.gender,
-                        ageGroup = attr.age,
-                        persona = attr.persona,
-                        preferredVoiceId = attr.voice_id,
-                    )
-                }.distinctBy { it.name }
+                val hints = aggregateCharacterHints(result)
                 if (hints.isNotEmpty()) {
                     BreezeCastStore.instance.upsertAiCharacters(
                         bookUrl = bookUrl,
@@ -145,6 +148,43 @@ class BreezeAiDirector(
             saveCachedAttributions(bookUrl, chapterUrl, paragraphs, model, allAttributions)
         }
         allAttributions
+    }
+
+    /**
+     * Collapse one batch's per-quote attributions into one hint per character by
+     * majority vote, so a single odd LLM answer cannot flip the cast.
+     */
+    private fun aggregateCharacterHints(attributions: List<QuoteAttribution>): List<AiCharacterHint> {
+        return attributions
+            .mapNotNull { attr ->
+                val clean = BreezeCastStore.sanitizeCharacterName(attr.speaker) ?: return@mapNotNull null
+                clean to attr
+            }
+            .groupBy({ it.first }, { it.second })
+            .map { (name, group) ->
+                AiCharacterHint(
+                    name = name,
+                    gender = majorityVote(
+                        group.map { it.gender.trim().uppercase() },
+                        setOf("M", "F"),
+                    ) ?: "U",
+                    ageGroup = majorityVote(
+                        group.map { it.age.trim().lowercase() },
+                        setOf("youth", "adult", "elder"),
+                    ) ?: "adult",
+                    persona = majorityVote(group.map { it.persona.trim() }).orEmpty(),
+                    preferredVoiceId = majorityVote(group.map { it.voice_id.trim() }).orEmpty(),
+                )
+            }
+    }
+
+    private fun majorityVote(values: List<String>, allowed: Set<String>? = null): String? {
+        return values
+            .filter { it.isNotBlank() && (allowed == null || it in allowed) }
+            .groupingBy { it }
+            .eachCount()
+            .maxByOrNull { it.value }
+            ?.key
     }
 
     suspend fun testConnection(): Result<String> = withContext(Dispatchers.IO) {
@@ -198,10 +238,12 @@ class BreezeAiDirector(
         var lastAppendedParagraph = -1
 
         for (pIdx in quoteParagraphIndices) {
-            val prevIdx = (pIdx - 1).coerceAtLeast(0)
-            if (prevIdx > lastAppendedParagraph && prevIdx < pIdx) {
-                sb.append(paragraphs[prevIdx]).append('\n')
-                lastAppendedParagraph = prevIdx
+            val contextStart = (pIdx - 2).coerceAtLeast(0)
+            for (ctxIdx in contextStart until pIdx) {
+                if (ctxIdx > lastAppendedParagraph) {
+                    sb.append(paragraphs[ctxIdx]).append('\n')
+                    lastAppendedParagraph = ctxIdx
+                }
             }
             val line = renderTaggedParagraph(baseSegments[pIdx])
             val count = baseSegments[pIdx].count { it.isDialogue && it.quoteGlobalIndex >= 0 }
@@ -246,8 +288,12 @@ class BreezeAiDirector(
     private fun callLlmForBatch(
         taggedText: String,
         knownCharacters: List<String>,
+        bookUrl: String = "",
     ): List<QuoteAttribution> {
-        val roster = BreezeCastStore.instance.buildCastingRosterForPrompt(BreezeTtsConfig.narratorVoiceId)
+        val roster = BreezeCastStore.instance.buildCastingRosterForPrompt(
+            BreezeTtsConfig.narratorVoiceId,
+            bookUrl,
+        )
         val systemPrompt = buildString {
             append("你是有声书剧本导演与选角总监。请为文本中带编号的对白 [Q编号] 判断：speaker(角色名)、gender(严格 M/F/U)、age(youth/adult/elder)、persona(6字内人设声线，如“清冷御姐”“沉稳青年男”)、voice_id(从候选音色库中严格按性别选最贴合人设的voice_id，严禁男选女或女选男)、emotion(10字内语气指令)、vocal(仅限 \"\" / \"笑\" / \"叹气\" / \"咳嗽\" / \"清嗓子\")。\n")
             if (knownCharacters.isNotEmpty()) {
@@ -255,6 +301,7 @@ class BreezeAiDirector(
             }
             if (roster.isNotBlank()) {
                 append("候选音色库：\n").append(roster).append("\n")
+                append("新角色优先选用未标注 [已用: ...] 的同性别音色。\n")
             }
             append("严格输出 JSON 数组，不要输出任何额外解释：\n")
             append("[{\"q\":0,\"speaker\":\"林凡\",\"gender\":\"M\",\"age\":\"youth\",\"persona\":\"沉稳青年男\",\"voice_id\":\"voc_xxx\",\"emotion\":\"冷淡试探\",\"vocal\":\"笑\"}]")
@@ -310,13 +357,60 @@ class BreezeAiDirector(
                 .removeSuffix("```")
                 .trim()
             val startIdx = cleaned.indexOf('[')
+            if (startIdx < 0) return emptyList()
             val endIdx = cleaned.lastIndexOf(']')
-            if (startIdx < 0 || endIdx <= startIdx) return emptyList()
-            val jsonSlice = cleaned.substring(startIdx, endIdx + 1)
-            return runCatching {
-                val type = object : TypeToken<List<QuoteAttribution>>() {}.type
-                GSON.fromJson<List<QuoteAttribution>>(jsonSlice, type).orEmpty()
-            }.getOrDefault(emptyList())
+            if (endIdx > startIdx) {
+                val jsonSlice = cleaned.substring(startIdx, endIdx + 1)
+                val parsed = runCatching {
+                    val type = object : TypeToken<List<QuoteAttribution>>() {}.type
+                    GSON.fromJson<List<QuoteAttribution>>(jsonSlice, type).orEmpty()
+                }.getOrNull()
+                if (parsed != null) return parsed
+            }
+            return salvageAttributionObjects(cleaned, startIdx)
+        }
+
+        /**
+         * Recover complete `{...}` objects from a truncated array. Braces inside JSON
+         * strings are ignored, and `\` escapes are honoured so quotes stay balanced.
+         */
+        private fun salvageAttributionObjects(text: String, startIdx: Int): List<QuoteAttribution> {
+            val type = object : TypeToken<QuoteAttribution>() {}.type
+            val results = ArrayList<QuoteAttribution>()
+            var depth = 0
+            var objectStart = -1
+            var inString = false
+            var escaped = false
+            for (i in startIdx until text.length) {
+                val ch = text[i]
+                if (inString) {
+                    when {
+                        escaped -> escaped = false
+                        ch == '\\' -> escaped = true
+                        ch == '"' -> inString = false
+                    }
+                    continue
+                }
+                when (ch) {
+                    '"' -> inString = true
+                    '{' -> {
+                        if (depth == 0) objectStart = i
+                        depth++
+                    }
+                    '}' -> {
+                        if (depth == 0) continue
+                        depth--
+                        if (depth == 0 && objectStart >= 0) {
+                            val objectText = text.substring(objectStart, i + 1)
+                            runCatching {
+                                GSON.fromJson<QuoteAttribution>(objectText, type)
+                            }.getOrNull()?.let { results.add(it) }
+                            objectStart = -1
+                        }
+                    }
+                }
+            }
+            return results
         }
 
         fun applyAttributions(

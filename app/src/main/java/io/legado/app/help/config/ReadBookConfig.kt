@@ -53,6 +53,8 @@ internal const val DEFAULT_UNDERLINE_DISTANCE = 4f
 internal const val MIN_UNDERLINE_DISTANCE = 0f
 internal const val MAX_UNDERLINE_DISTANCE = 30f
 private const val UNDERLINE_CONFIG_VERSION = 1
+internal const val DEFAULT_TITLE_SIZE_DELTA = 6
+private const val TITLE_TYPOGRAPHY_VERSION = 1
 
 internal fun underlineConfigReferencesChanged(
     previous: List<ReadBookConfig.Config>,
@@ -136,6 +138,21 @@ internal fun normalizeUnderlineConfigs(
 }
 
 /**
+ * 旧配置的标题字号默认与正文相同，迁移时提升为明显大于正文的默认值。
+ * 已经迁移过的配置保留用户手动调整后的值。
+ */
+internal fun normalizeTitleTypographyConfigs(configs: List<ReadBookConfig.Config>) {
+    configs.forEach { config ->
+        if (config.titleTypographyVersion < TITLE_TYPOGRAPHY_VERSION) {
+            if (config.titleSize < DEFAULT_TITLE_SIZE_DELTA) {
+                config.titleSize = DEFAULT_TITLE_SIZE_DELTA
+            }
+            config.titleTypographyVersion = TITLE_TYPOGRAPHY_VERSION
+        }
+    }
+}
+
+/**
  * 阅读界面配置
  */
 @Suppress("ConstPropertyName")
@@ -151,12 +168,24 @@ object ReadBookConfig {
     private var normalizedUnderlineConfigRefs: List<Config> = emptyList()
     private var normalizedShareConfig: Config? = null
 
-    private fun underlineConfigs(): List<Config> {
+    private fun configSources(): List<Config> {
         val configs = configList.toMutableList()
         if (::shareConfig.isInitialized && configs.none { it === shareConfig }) {
             configs += shareConfig
         }
         return configs
+    }
+
+    /**
+     * @return 是否有旧配置被迁移
+     */
+    private fun normalizeTitleTypographyConfig(): Boolean {
+        val configs = configSources()
+        if (configs.none { it.titleTypographyVersion < TITLE_TYPOGRAPHY_VERSION }) {
+            return false
+        }
+        normalizeTitleTypographyConfigs(configs)
+        return true
     }
 
     private fun underlineConfigSourcesChanged(): Boolean {
@@ -182,7 +211,7 @@ object ReadBookConfig {
             return
         }
         normalizeUnderlineConfigs(
-            underlineConfigs(),
+            configSources(),
             appCtx.getPrefInt(PreferKey.readStyleSelect)
         )
         underlineConfigInitialized = true
@@ -196,7 +225,7 @@ object ReadBookConfig {
 
     private inline fun updateUnderlineConfig(update: Config.() -> Unit) {
         normalizeUnderlineConfig()
-        underlineConfigs().forEach(update)
+        configSources().forEach(update)
     }
 
     private fun underlineConfig(): Config? {
@@ -257,7 +286,10 @@ object ReadBookConfig {
             configList.clear()
             configList.addAll(it)
         }
-        if (previous.isNotEmpty() && previous != configList) ResourceThemeGeneration.changed()
+        val titleMigrated = normalizeTitleTypographyConfig()
+        if (titleMigrated || (previous.isNotEmpty() && previous != configList)) {
+            ResourceThemeGeneration.changed()
+        }
     }
 
     fun initShareConfig(normalizeUnderline: Boolean = true) {
@@ -276,7 +308,10 @@ object ReadBookConfig {
             }
         }
         shareConfig = c ?: configList.getOrNull(5) ?: Config()
-        if (previous != null && previous != shareConfig) ResourceThemeGeneration.changed()
+        val titleMigrated = normalizeTitleTypographyConfig()
+        if (titleMigrated || (previous != null && previous != shareConfig)) {
+            ResourceThemeGeneration.changed()
+        }
         if (normalizeUnderline) normalizeUnderlineConfig()
     }
 
@@ -378,7 +413,10 @@ object ReadBookConfig {
         DefaultData.readConfigs.let {
             configList.clear()
             configList.addAll(it)
-            if (previous.isNotEmpty() && previous != configList) ResourceThemeGeneration.changed()
+            val titleMigrated = normalizeTitleTypographyConfig()
+            if (titleMigrated || (previous.isNotEmpty() && previous != configList)) {
+                ResourceThemeGeneration.changed()
+            }
             save()
         }
     }
@@ -771,6 +809,7 @@ object ReadBookConfig {
             exportConfig.paragraphSpacing = shareConfig.paragraphSpacing
             exportConfig.titleMode = shareConfig.titleMode
             exportConfig.titleSize = shareConfig.titleSize
+            exportConfig.titleTypographyVersion = shareConfig.titleTypographyVersion
             exportConfig.titleColor = shareConfig.titleColor
             exportConfig.splitChapterTitle = shareConfig.splitChapterTitle
             exportConfig.titleNumberSize = shareConfig.titleNumberSize
@@ -934,7 +973,8 @@ object ReadBookConfig {
         var titleLineSpacingExtra: Int = 0,//章节名行距相对字体行高的偏移，单位0.1
         var paragraphSpacing: Int = 2,//段距
         var titleMode: Int = 0,//标题位置 0:居左 1:居中 2:隐藏 3:居右
-        var titleSize: Int = 0,
+        var titleSize: Int = DEFAULT_TITLE_SIZE_DELTA,
+        var titleTypographyVersion: Int = 0,
         var titleColor: Int = 0,
         var splitChapterTitle: Boolean = false,
         var titleNumberSize: Int = 0,
@@ -1275,6 +1315,7 @@ object ReadBookConfig {
             "paragraphSpacing" to paragraphSpacing,
             "titleMode" to titleMode,
             "titleSize" to titleSize,
+            "titleTypographyVersion" to titleTypographyVersion,
             "titleColor" to titleColor,
             "splitChapterTitle" to splitChapterTitle,
             "titleNumberSize" to titleNumberSize,

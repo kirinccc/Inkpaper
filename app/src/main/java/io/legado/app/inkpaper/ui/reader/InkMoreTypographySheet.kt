@@ -68,6 +68,7 @@ fun InkMoreTypographySheet(
     var marginH by remember { mutableIntStateOf(ReadBookConfig.paddingLeft.coerceIn(8, 40)) }
     var marginV by remember { mutableIntStateOf(ReadBookConfig.paddingTop.coerceIn(0, 32)) }
     var letterSpacing by remember { mutableFloatStateOf(ReadBookConfig.letterSpacing.coerceIn(-0.05f, 0.30f)) }
+    var titleSizeDelta by remember { mutableIntStateOf(ReadBookConfig.titleSize.coerceIn(0, 16)) }
     var indentIndex by remember {
         mutableIntStateOf(
             when (ReadBookConfig.paragraphIndent.length) {
@@ -266,6 +267,31 @@ fun InkMoreTypographySheet(
                     },
                     modifier = Modifier.weight(1f),
                 )
+            }
+
+            // 标题字号
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("标题字号", color = colors.inkSecondary, fontSize = 13.sp)
+                Slider(
+                    value = titleSizeDelta.toFloat(),
+                    onValueChange = { titleSizeDelta = it.roundToInt() },
+                    onValueChangeFinished = {
+                        ReadBookConfig.titleSize = titleSizeDelta
+                        onTypographyChanged()
+                    },
+                    valueRange = 0f..16f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = colors.ink,
+                        activeTrackColor = colors.ink,
+                        inactiveTrackColor = colors.line,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+                Text("+$titleSizeDelta", color = colors.ink, fontFamily = serifFont, fontSize = 13.sp)
             }
 
             InkCardGroup {
