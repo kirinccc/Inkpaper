@@ -107,13 +107,6 @@ object BreezePackManager {
             .toList()
         val bookSource = appDb.bookSourceDao.getBookSource(book.origin)
         val bookHash = BreezeContentDigest.bookHash(book.bookUrl)
-        val cast = BreezeCastStore.instance.getBookCast(book.bookUrl)
-        val defaultVoices = mapOf(
-            "narrator" to BreezeTtsConfig.narratorVoiceId,
-            "male" to BreezeTtsConfig.maleVoiceId,
-            "female" to BreezeTtsConfig.femaleVoiceId,
-            "elder" to BreezeTtsConfig.elderVoiceId,
-        )
         val store = BreezeChapterPackStore.instance
         var submitted = 0
         var skipped = 0
@@ -138,15 +131,10 @@ object BreezePackManager {
                 if (store.hasValidPack(bookHash, digestResult.contentDigest)) {
                     skipped++
                 } else {
-                    // Only the first submitted chapter carries the full cast; later ones pass
-                    // just user-locked entries so a stale unlocked snapshot cannot overwrite
-                    // cast state already advanced on the Studio side.
-                    val chapterCast = if (submitted == 0) cast else cast.filter { it.lockedByUser }
                     BreezeStudioClient.submitChapters(
                         bookUrl = book.bookUrl,
                         bookHash = bookHash,
                         bookTitle = book.name,
-                        cast = chapterCast,
                         chapters = listOf(
                             StudioChapterSubmitPayload(
                                 chapterIndex = chapter.index,
@@ -155,11 +143,8 @@ object BreezePackManager {
                                 paragraphs = paragraphs,
                                 contentDigest = digestResult.contentDigest,
                                 includesTitle = digestResult.includesTitle,
-                                dramaMode = BreezeTtsConfig.dramaMode.id,
-                                stylePreset = BreezeTtsConfig.stylePreset.id,
                             ),
                         ),
-                        defaultVoices = defaultVoices,
                     ).getOrThrow()
                     submitted++
                 }
@@ -210,11 +195,6 @@ object BreezePackManager {
                     failed++
                 }
             }
-            runCatching {
-                BreezeStudioClient.getBookCast(bookHash).getOrNull()?.let { remote ->
-                    BreezeCastStore.instance.mergeRemoteCast(bookUrl, remote.cast)
-                }
-            }
             currentCoroutineContext().ensureActive()
             Result.success(
                 SyncPacksResult(
@@ -237,9 +217,8 @@ object BreezePackManager {
         chapterIndex: Int,
     ) {
         if (book == null || book.bookUrl.isBlank()) return
-        if (!BreezeTtsConfig.isLocalStudioMode()) return
-        if (!BreezeTtsConfig.preferChapterPack) return
-        if (BreezeTtsConfig.studioBaseUrl.isBlank()) return
+        if (!BreezeTtsConfig.wifiAutoPrefetch) return
+        if (!BreezeTtsConfig.hasStudioUrl()) return
         if (!isWifiConnected(context)) return
 
         val bookHash = BreezeContentDigest.bookHash(book.bookUrl)

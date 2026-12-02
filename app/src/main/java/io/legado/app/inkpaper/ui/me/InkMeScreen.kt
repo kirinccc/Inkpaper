@@ -74,6 +74,7 @@ fun InkMeScreen(
 ) {
     val colors = InkTheme.colors
     val uiPrefs by InkThemeController.prefs.collectAsStateWithLifecycle()
+    val configVersion by BreezeTtsConfig.configVersion.collectAsStateWithLifecycle()
 
     val shelfBooks by appDb.bookDao.flowAll().collectAsStateWithLifecycle(initialValue = emptyList())
     val enabledSources by appDb.bookSourceDao.flowEnabled().collectAsStateWithLifecycle(initialValue = emptyList())
@@ -213,11 +214,13 @@ fun InkMeScreen(
                         onClick = onOpenReadHabits,
                     )
                     InkListRow(
-                        title = "Breeze AI 有声书",
-                        subtitle = if (BreezeTtsConfig.hasApiKey()) {
-                            "${BreezeTtsConfig.dramaMode.label} · 多角色演播"
-                        } else {
-                            "配置 Breeze API Key 与多角色声优"
+                        title = "PC 有声书工作台",
+                        subtitle = remember(configVersion) {
+                            if (BreezeTtsConfig.hasStudioUrl()) {
+                                "已配置局域网同步 · 离线包播报"
+                            } else {
+                                "配置 PC Studio 局域网同步地址"
+                            }
                         },
                         leading = {
                             Icon(Icons.Outlined.GraphicEq, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(20.dp))

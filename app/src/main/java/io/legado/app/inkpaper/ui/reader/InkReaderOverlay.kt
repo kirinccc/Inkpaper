@@ -82,6 +82,7 @@ import io.legado.app.inkpaper.design.InkListRow
 import io.legado.app.inkpaper.design.InkSegmentedControl
 import io.legado.app.inkpaper.design.InkSwitch
 import io.legado.app.inkpaper.design.InkTheme
+import io.legado.app.inkpaper.tts.BreezePlaybackState
 import io.legado.app.inkpaper.tts.BreezePlaybackTracker
 import io.legado.app.model.ReadBook
 import kotlin.math.roundToInt
@@ -745,7 +746,10 @@ fun InkReaderOverlay(
     }
 
     val breezeStatus by BreezePlaybackTracker.status.collectAsStateWithLifecycle()
-    if (!state.hasAnyVisibleLayer && breezeStatus.isRunning && breezeStatus.speaker.isNotBlank()) {
+    val breezeListening = breezeStatus.isRunning &&
+        (breezeStatus.state == BreezePlaybackState.PLAYING ||
+            breezeStatus.state == BreezePlaybackState.LOADING_PACK)
+    if (!state.hasAnyVisibleLayer && breezeListening) {
         Box(modifier = Modifier.fillMaxSize()) {
             Surface(
                 modifier = Modifier
@@ -771,10 +775,12 @@ fun InkReaderOverlay(
                         modifier = Modifier.size(14.dp),
                     )
                     Text(
-                        text = if (breezeStatus.isBuffering) {
-                            "${breezeStatus.speaker} · 缓冲"
-                        } else {
-                            breezeStatus.speaker
+                        text = when {
+                            breezeStatus.state == BreezePlaybackState.LOADING_PACK ->
+                                "拉取有声书…"
+                            breezeStatus.isBuffering ->
+                                "${breezeStatus.speaker.ifBlank { "旁白" }} · 缓冲"
+                            else -> breezeStatus.speaker.ifBlank { "旁白" }
                         },
                         color = colors.ink,
                         fontSize = 11.5.sp,

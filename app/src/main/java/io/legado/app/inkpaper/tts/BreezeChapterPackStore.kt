@@ -74,7 +74,7 @@ data class BookPackStats(
  * Offline chapter-pack store.
  *
  * Deliberately rooted in `noBackupFilesDir/breeze_packs`, completely separate from both
- * AutoBackup and the disposable [BreezeAudioCache] LRU directory, so cache trimming and
+ * AutoBackup and any disposable audio cache directory, so cache trimming and
  * "clear cache" can never destroy a downloaded pack.
  */
 class BreezeChapterPackStore(
@@ -194,84 +194,33 @@ class BreezeChapterPackStore(
         }
     }
 
-    /**
-     * Atomically replace one segment's audio plus the pack manifest.
-     *
-     * The new `.opus` bytes are staged in a hidden temp file and renamed over the
-     * target segment file, then the updated `manifest.json` is staged and renamed
-     * the same way, so readers never observe a partially written pack.
-     */
-    fun replaceSegmentAudioAndManifest(
-        bookHash: String,
-        contentDigest: String,
-        updatedSegment: ChapterPackSegment,
-        newPackVersion: Long,
-        opusBytes: ByteArray,
-    ): ChapterAudioPack {
-        requireValidBookHash(bookHash)
-        requireValidContentDigest(contentDigest)
-        if (updatedSegment.segmentId.isBlank()) {
-            throw IOException("Invalid segmentId: ${updatedSegment.segmentId}")
-        }
-        if (!isSafeRelativeFileName(updatedSegment.audioFile)) {
-            throw IOException("Unsafe segment audioFile: ${updatedSegment.audioFile}")
-        }
-        if (opusBytes.isEmpty()) {
-            throw IOException("Segment audio is empty: ${updatedSegment.segmentId}")
-        }
-        synchronized(publishLock) {
-            val dir = File(File(rootDirProvider(), bookHash), contentDigest)
-            val manifestFile = File(dir, MANIFEST_FILE_NAME)
-            if (!manifestFile.isFile || manifestFile.length() <= 0L) {
-                throw IOException("Pack manifest is missing: ${manifestFile.absolutePath}")
-            }
-            val manifest = runCatching {
-                GSON.fromJson(
-                    manifestFile.readText(Charsets.UTF_8),
-                    ChapterAudioManifest::class.java,
-                )
-            }.getOrNull() ?: throw IOException("Pack manifest is not valid JSON")
-            if (manifest.bookHash.isNotBlank() && manifest.bookHash != bookHash) {
-                throw IOException("Pack manifest bookHash does not match request")
-            }
-            if (manifest.contentDigest.isNotBlank() && manifest.contentDigest != contentDigest) {
-                throw IOException("Pack manifest contentDigest does not match request")
-            }
-            val segments = manifest.segments.toMutableList()
-            val index = segments.indexOfFirst { it.segmentId == updatedSegment.segmentId }
-            if (index < 0) {
-                throw IOException("Segment not found: ${updatedSegment.segmentId}")
-            }
-            segments[index] = updatedSegment
-
-            val temporaryAudio = File(dir, ".seg_${UUID.randomUUID()}.tmp")
-            try {
-                temporaryAudio.writeBytes(opusBytes)
-                publishFileAtomically(temporaryAudio, File(dir, updatedSegment.audioFile))
-            } finally {
-                if (temporaryAudio.exists()) temporaryAudio.delete()
-            }
-
-            val newManifest = manifest.copy(
-                packVersion = maxOf(newPackVersion, manifest.packVersion + 1),
-                warnCount = segments.count { it.qualityFlag != "ok" && it.qualityFlag.isNotBlank() },
-                segments = segments,
-            )
-            val temporaryManifest = File(dir, ".manifest_${UUID.randomUUID()}.tmp")
-            try {
-                temporaryManifest.writeText(GSON.toJson(newManifest), Charsets.UTF_8)
-                publishFileAtomically(temporaryManifest, manifestFile)
-            } finally {
-                if (temporaryManifest.exists()) temporaryManifest.delete()
-            }
-            return ChapterAudioPack(dir = dir, manifest = newManifest)
-        }
-    }
-
     fun getSilenceOpusFile(durationMs: Int): File? {
         if (durationMs <= 0) return null
         val file = silenceFile(durationMs)
         return file.takeIf { it.isFile && it.length() > 0L }
+    }
+
+    /**
+     * Return a cached silence WAV for [durationMs], generating it via [wavBytesProvider]
+     * on first use. The bytes are staged in a temp file and atomically published, so
+     * concurrent readers never see a partially written file.
+     */
+    fun getOrCreateSilenceWavFile(
+        durationMs: Int,
+        wavBytesProvider: () -> ByteArray,
+    ): File {
+        require(durationMs > 0) { "durationMs must be positive" }
+        val file = silenceWavFile(durationMs)
+        if (file.isFile && file.length() > 0L) return file
+        val parent = file.parentFile ?: throw IOException("Silence file has no parent")
+        if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) {
+            throw IOException("Cannot create silence directory: ${parent.absolutePath}")
+        }
+        synchronized(publishLock) {
+            if (file.isFile && file.length() > 0L) return file
+            writeSilenceFileAtomically(file, wavBytesProvider())
+        }
+        return file
     }
 
     fun saveSilenceOpus(durationMs: Int, bytes: ByteArray): File {
@@ -282,18 +231,7 @@ class BreezeChapterPackStore(
             throw IOException("Cannot create silence directory: ${parent.absolutePath}")
         }
         synchronized(publishLock) {
-            val temporary = File.createTempFile("pause_", ".part", parent)
-            try {
-                temporary.writeBytes(bytes)
-                if (!temporary.renameTo(file)) {
-                    file.delete()
-                    if (!temporary.renameTo(file)) {
-                        throw IOException("Cannot publish silence file: ${file.absolutePath}")
-                    }
-                }
-            } finally {
-                if (temporary.exists()) temporary.delete()
-            }
+            writeSilenceFileAtomically(file, bytes)
         }
         return file
     }
@@ -365,6 +303,26 @@ class BreezeChapterPackStore(
         return File(File(rootDir(), SILENCE_DIR_NAME), "pause_${durationMs}.opus")
     }
 
+    private fun silenceWavFile(durationMs: Int): File {
+        return File(File(rootDir(), SILENCE_DIR_NAME), "pause_${durationMs}.wav")
+    }
+
+    private fun writeSilenceFileAtomically(file: File, bytes: ByteArray) {
+        val parent = file.parentFile ?: throw IOException("Silence file has no parent")
+        val temporary = File.createTempFile("pause_", ".part", parent)
+        try {
+            temporary.writeBytes(bytes)
+            if (!temporary.renameTo(file)) {
+                file.delete()
+                if (!temporary.renameTo(file)) {
+                    throw IOException("Cannot publish silence file: ${file.absolutePath}")
+                }
+            }
+        } finally {
+            if (temporary.exists()) temporary.delete()
+        }
+    }
+
     private fun extractZipSafely(zipStream: InputStream, tmpDir: File) {
         val canonicalRoot = tmpDir.canonicalPath + File.separator
         ZipInputStream(zipStream).use { zip ->
@@ -415,15 +373,6 @@ class BreezeChapterPackStore(
                 throw IOException("Cannot publish pack: ${targetDir.absolutePath}")
             }
             oldDir?.deleteRecursively()
-        }
-    }
-
-    private fun publishFileAtomically(temporary: File, target: File) {
-        if (!temporary.renameTo(target)) {
-            target.delete()
-            if (!temporary.renameTo(target)) {
-                throw IOException("Cannot publish pack file: ${target.absolutePath}")
-            }
         }
     }
 

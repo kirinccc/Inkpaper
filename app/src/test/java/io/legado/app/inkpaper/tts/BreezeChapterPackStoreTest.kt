@@ -84,32 +84,51 @@ class BreezeChapterPackStoreTest {
     }
 
     @Test
-    fun `audio cache trim and clear do not delete chapter packs`() {
-        val manifest = manifest(contentDigest)
-        store.savePackFromZip(bookHash, contentDigest, ByteArrayInputStream(buildZip(manifest)))
+    fun `silence wav is created once and reused from cache`() {
+        var providerCalls = 0
+        val provider = {
+            providerCalls++
+            byteArrayOf(0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00)
+        }
 
-        val cacheDir = tempFolder.newFolder("breeze_audio_cache")
-        val cache = BreezeAudioCache { cacheDir }
-        cache.writeStream(
-            key = "dummy",
-            extension = "mp3",
-            input = ByteArrayInputStream(ByteArray(1024) { 1 }),
-            checkActive = {},
-        )
-        cache.clearAll()
-        cache.writeStream(
-            key = "dummy2",
-            extension = "mp3",
-            input = ByteArrayInputStream(ByteArray(4096) { 2 }),
-            checkActive = {},
-        )
-        cache.trimToMaxBytes(maxBytes = 1L)
+        val first = store.getOrCreateSilenceWavFile(240, provider)
+        assertEquals(File(File(rootDir, "_silence"), "pause_240.wav"), first)
+        assertTrue(first.isFile)
+        assertTrue(first.length() > 0L)
+        assertEquals(1, providerCalls)
 
-        assertTrue(cacheDir.isDirectory)
-        assertTrue(store.hasValidPack(bookHash, contentDigest))
-        val loaded = store.loadPack(bookHash, contentDigest)
-        assertNotNull(loaded)
-        assertTrue(loaded!!.segmentFile(loaded.manifest.segments[1]).isFile)
+        val second = store.getOrCreateSilenceWavFile(240, provider)
+        assertEquals(first, second)
+        assertEquals(1, providerCalls)
+    }
+
+    @Test
+    fun `silence opus is written into silence directory`() {
+        val saved = store.saveSilenceOpus(320, byteArrayOf(0x4F, 0x67, 0x67, 0x53))
+
+        assertEquals(File(File(rootDir, "_silence"), "pause_320.opus"), saved)
+        assertTrue(saved.isFile)
+        assertTrue(saved.length() > 0L)
+    }
+
+    @Test
+    fun `silence files do not affect book stats or deletion`() {
+        store.savePackFromZip(
+            bookHash,
+            contentDigest,
+            ByteArrayInputStream(buildZip(manifest(contentDigest))),
+        )
+        val wav = store.getOrCreateSilenceWavFile(240) { byteArrayOf(1, 2, 3, 4) }
+        val opus = store.saveSilenceOpus(320, byteArrayOf(0x4F, 0x67, 0x67, 0x53))
+
+        val stats = store.listAllBookStats()
+        assertEquals(1, stats.size)
+        assertEquals(bookHash, stats[0].bookHash)
+
+        assertEquals(1, store.deleteBookPacks(bookHash))
+        assertTrue(wav.isFile)
+        assertTrue(opus.isFile)
+        assertTrue(File(rootDir, "_silence").isDirectory)
     }
 
     @Test

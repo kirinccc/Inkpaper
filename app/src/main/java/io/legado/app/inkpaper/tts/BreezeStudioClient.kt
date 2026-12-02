@@ -1,7 +1,6 @@
 package io.legado.app.inkpaper.tts
 
 import com.google.gson.JsonArray
-import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import io.legado.app.utils.GSON
@@ -22,9 +21,7 @@ data class StudioChapterSubmitPayload(
     val title: String,
     val paragraphs: List<String>,
     val contentDigest: String,
-    val includesTitle: Boolean,
-    val dramaMode: String,
-    val stylePreset: String,
+    val includesTitle: Boolean = true,
 )
 
 data class StudioChapterStatus(
@@ -47,17 +44,20 @@ data class StudioJobResponse(
     val chapters: List<StudioChapterStatus> = emptyList(),
 )
 
-data class StudioSegmentRegenResult(
-    val packVersion: Long,
-    val warnCount: Int,
-    val segment: ChapterPackSegment,
-    val opusBytes: ByteArray,
+data class StudioHealthStatus(
+    val ok: Boolean,
+    val service: String = "",
+    val version: String = "",
+    val protocolVersion: Int = 1,
+    val engineReady: Boolean = false,
+    val authRequired: Boolean = false,
+    val tokenValid: Boolean = true,
+    val lanIps: List<String> = emptyList(),
+    val rawBody: String = "",
 )
 
-data class StudioCastSyncResult(
-    val cast: List<CharacterCastEntry>,
-    val pronunciationMap: Map<String, String>,
-)
+/** Studio returned a non-2xx response; [code] is the HTTP status (401 = bad token). */
+class StudioHttpException(val code: Int, message: String) : IOException(message)
 
 /** Normalise a user-entered Studio URL: trim trailing slashes and a trailing `/v1`. */
 fun studioRootUrl(rawUrl: String): String {
@@ -80,6 +80,75 @@ fun applyStudioToken(builder: Request.Builder, token: String): Request.Builder {
         builder.header("X-Studio-Token", token.trim())
     }
     return builder
+}
+
+/** Parse a `/health` body. Pure JVM so it can be unit-tested without Android. */
+internal fun parseHealthResponse(body: String): StudioHealthStatus {
+    val root = runCatching { JsonParser.parseString(body) }.getOrNull()
+        ?.takeIf { it.isJsonObject }
+        ?.asJsonObject
+        ?: return StudioHealthStatus(ok = false, rawBody = body)
+    val okElement = root.get("ok")
+    val ok = if (okElement != null && !okElement.isJsonNull) {
+        runCatching { okElement.asBoolean }.getOrDefault(false)
+    } else {
+        jsonString(root, "status").equals("ok", ignoreCase = true)
+    }
+    val tokenValid = if (root.has("token_valid") || root.has("tokenValid")) {
+        jsonBoolean(root, "token_valid", "tokenValid")
+    } else {
+        true
+    }
+    val lanIps = when {
+        root.get("lan_ips")?.isJsonArray == true -> root.getAsJsonArray("lan_ips")
+        root.get("lanIps")?.isJsonArray == true -> root.getAsJsonArray("lanIps")
+        else -> JsonArray()
+    }.mapNotNull { element ->
+        if (!element.isJsonPrimitive) return@mapNotNull null
+        runCatching { element.asString }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+    }
+    return StudioHealthStatus(
+        ok = ok,
+        service = jsonString(root, "service"),
+        version = jsonString(root, "version"),
+        protocolVersion = jsonInt(root, "protocol_version", "protocolVersion") ?: 1,
+        engineReady = jsonBoolean(root, "engine_ready", "engineReady"),
+        authRequired = jsonBoolean(root, "auth_required", "authRequired"),
+        tokenValid = tokenValid,
+        lanIps = lanIps,
+        rawBody = body,
+    )
+}
+
+/** Build the `POST /api/studio/jobs` payload: no cast, drama mode or style preset. */
+internal fun buildSubmitJobJson(
+    bookUrl: String,
+    bookHash: String,
+    bookTitle: String,
+    chapters: List<StudioChapterSubmitPayload>,
+    jobId: String? = null,
+): JsonObject {
+    val chapterArray = JsonArray()
+    for (chapter in chapters) {
+        chapterArray.add(
+            JsonObject().apply {
+                addProperty("chapterIndex", chapter.chapterIndex)
+                addProperty("chapterUrl", chapter.chapterUrl)
+                addProperty("title", chapter.title)
+                addProperty("chapterTitle", chapter.title)
+                add("paragraphs", GSON.toJsonTree(chapter.paragraphs))
+                addProperty("contentDigest", chapter.contentDigest)
+                addProperty("includesTitle", chapter.includesTitle)
+            },
+        )
+    }
+    return JsonObject().apply {
+        addProperty("bookUrl", bookUrl)
+        addProperty("bookHash", bookHash)
+        addProperty("bookTitle", bookTitle)
+        if (!jobId.isNullOrBlank()) addProperty("jobId", jobId)
+        add("chapters", chapterArray)
+    }
 }
 
 /**
@@ -114,7 +183,7 @@ object BreezeStudioClient {
     suspend fun checkHealth(
         studioBaseUrl: String = BreezeTtsConfig.studioBaseUrl,
         token: String = BreezeTtsConfig.studioToken,
-    ): Result<String> = withContext(Dispatchers.IO) {
+    ): Result<StudioHealthStatus> = withContext(Dispatchers.IO) {
         runCatching {
             val root = studioRootUrl(studioBaseUrl)
             if (root.isBlank()) throw IOException("Studio 地址为空")
@@ -124,10 +193,20 @@ object BreezeStudioClient {
             ).build()
             probeClient.newCall(request).execute().use { response ->
                 val body = response.body.string()
-                if (!response.isSuccessful) {
-                    throw IOException("Studio health 失败 (${response.code})")
+                if (response.code == 401) {
+                    throw StudioHttpException(401, "Studio Token 无效，请核对访问令牌")
                 }
-                body
+                if (!response.isSuccessful) {
+                    throw StudioHttpException(
+                        response.code,
+                        "Studio health 失败 (${response.code}): ${body.take(160)}",
+                    )
+                }
+                val status = parseHealthResponse(body)
+                if (status.authRequired && !status.tokenValid) {
+                    throw StudioHttpException(401, "Studio Token 无效，请核对访问令牌")
+                }
+                status
             }
         }
     }
@@ -136,9 +215,7 @@ object BreezeStudioClient {
         bookUrl: String,
         bookHash: String,
         bookTitle: String,
-        cast: List<CharacterCastEntry>,
         chapters: List<StudioChapterSubmitPayload>,
-        defaultVoices: Map<String, String>,
         studioBaseUrl: String = BreezeTtsConfig.studioBaseUrl,
         token: String = BreezeTtsConfig.studioToken,
     ): Result<StudioJobResponse> = withContext(Dispatchers.IO) {
@@ -146,33 +223,12 @@ object BreezeStudioClient {
             val root = studioRootUrl(studioBaseUrl)
             if (root.isBlank()) throw IOException("Studio 地址为空")
             if (chapters.isEmpty()) throw IOException("没有需要提交的章节")
-            val chapterArray = JsonArray()
-            for (chapter in chapters) {
-                chapterArray.add(
-                    JsonObject().apply {
-                        addProperty("chapterIndex", chapter.chapterIndex)
-                        addProperty("chapterUrl", chapter.chapterUrl)
-                        addProperty("title", chapter.title)
-                        addProperty("chapterTitle", chapter.title)
-                        add("paragraphs", GSON.toJsonTree(chapter.paragraphs))
-                        addProperty("contentDigest", chapter.contentDigest)
-                        addProperty("includesTitle", chapter.includesTitle)
-                        addProperty("dramaMode", chapter.dramaMode)
-                        addProperty("stylePreset", chapter.stylePreset)
-                    },
-                )
-            }
-            val firstChapter = chapters.first()
-            val payload = JsonObject().apply {
-                addProperty("bookUrl", bookUrl)
-                addProperty("bookHash", bookHash)
-                addProperty("bookTitle", bookTitle)
-                addProperty("dramaMode", firstChapter.dramaMode)
-                addProperty("stylePreset", firstChapter.stylePreset)
-                add("cast", GSON.toJsonTree(cast))
-                add("defaultVoices", GSON.toJsonTree(defaultVoices))
-                add("chapters", chapterArray)
-            }
+            val payload = buildSubmitJobJson(
+                bookUrl = bookUrl,
+                bookHash = bookHash,
+                bookTitle = bookTitle,
+                chapters = chapters,
+            )
             val request = applyStudioToken(
                 Request.Builder()
                     .url("$root/api/studio/jobs")
@@ -182,7 +238,10 @@ object BreezeStudioClient {
             transferClient.newCall(request).execute().use { response ->
                 val body = response.body.string()
                 if (!response.isSuccessful) {
-                    throw IOException("提交离线预制任务失败 (${response.code}): ${body.take(160)}")
+                    throw StudioHttpException(
+                        response.code,
+                        "提交离线预制任务失败 (${response.code}): ${body.take(160)}",
+                    )
                 }
                 val parsed = GSON.fromJson(body, StudioJobResponse::class.java)
                     ?: throw IOException("Studio 返回了空任务响应")
@@ -210,7 +269,10 @@ object BreezeStudioClient {
             client.newCall(request).execute().use { response ->
                 val body = response.body.string()
                 if (!response.isSuccessful) {
-                    throw IOException("查询离线章节状态失败 (${response.code})")
+                    throw StudioHttpException(
+                        response.code,
+                        "查询离线章节状态失败 (${response.code})",
+                    )
                 }
                 parseChapterStatuses(body)
             }
@@ -241,8 +303,9 @@ object BreezeStudioClient {
                     200 -> response.body.byteStream().use { stream ->
                         store.savePackFromZip(bookHash, contentDigest, stream)
                     }
-                    else -> throw IOException(
-                        "下载离线章节包失败 (${response.code}): ${response.body.string().take(160)}"
+                    else -> throw StudioHttpException(
+                        response.code,
+                        "下载离线章节包失败 (${response.code}): ${response.body.string().take(160)}",
                     )
                 }
             }
@@ -264,285 +327,6 @@ object BreezeStudioClient {
             }
             pack
         }
-    }
-
-    /** Re-synthesise a single pack segment and download the refreshed `.opus` bytes. */
-    suspend fun regenerateSegment(
-        bookHash: String,
-        contentDigest: String,
-        segmentId: String,
-        speaker: String? = null,
-        voiceId: String? = null,
-        emotion: String? = null,
-        vocalTag: String? = null,
-        ttsText: String? = null,
-        seed: Int? = null,
-        studioBaseUrl: String = BreezeTtsConfig.studioBaseUrl,
-        token: String = BreezeTtsConfig.studioToken,
-    ): Result<StudioSegmentRegenResult> = withContext(Dispatchers.IO) {
-        runCatching {
-            val root = studioRootUrl(studioBaseUrl)
-            if (root.isBlank()) throw IOException("Studio 地址为空")
-            if (bookHash.isBlank() || contentDigest.isBlank() || segmentId.isBlank()) {
-                throw IOException("重生成参数不完整")
-            }
-            val payload = JsonObject().apply {
-                speaker?.let { addProperty("speaker", it) }
-                voiceId?.let { addProperty("voiceId", it) }
-                emotion?.let { addProperty("emotion", it) }
-                vocalTag?.let { addProperty("vocalTag", it) }
-                ttsText?.let { addProperty("ttsText", it) }
-                seed?.let { addProperty("seed", it) }
-            }
-            val regenRequest = applyStudioToken(
-                Request.Builder()
-                    .url("$root/api/studio/packs/$bookHash/$contentDigest/segments/$segmentId/regen")
-                    .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE)),
-                token,
-            ).build()
-            val responseBody = transferClient.newCall(regenRequest).execute().use { response ->
-                val body = response.body.string()
-                if (!response.isSuccessful) {
-                    throw IOException("重生成单句失败 (${response.code}): ${body.take(160)}")
-                }
-                body
-            }
-            val parsed = parseSegmentRegenBody(responseBody, root, bookHash, contentDigest, segmentId)
-            val audioRequest = applyStudioToken(
-                Request.Builder().url(parsed.audioUrl).get(),
-                token,
-            ).build()
-            val opusBytes = transferClient.newCall(audioRequest).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IOException("下载重生成单句失败 (${response.code})")
-                }
-                response.body.bytes()
-            }
-            if (opusBytes.isEmpty()) throw IOException("Studio 返回了空单句音频")
-            StudioSegmentRegenResult(
-                packVersion = parsed.packVersion,
-                warnCount = parsed.warnCount,
-                segment = parsed.segment,
-                opusBytes = opusBytes,
-            )
-        }
-    }
-
-    suspend fun getBookCast(
-        bookHash: String,
-        studioBaseUrl: String = BreezeTtsConfig.studioBaseUrl,
-        token: String = BreezeTtsConfig.studioToken,
-    ): Result<StudioCastSyncResult> = withContext(Dispatchers.IO) {
-        runCatching {
-            val root = studioRootUrl(studioBaseUrl)
-            if (root.isBlank()) throw IOException("Studio 地址为空")
-            if (bookHash.isBlank()) throw IOException("bookHash 为空")
-            val request = applyStudioToken(
-                Request.Builder()
-                    .url("$root/api/studio/books/$bookHash/cast")
-                    .get(),
-                token,
-            ).build()
-            transferClient.newCall(request).execute().use { response ->
-                val body = response.body.string()
-                if (!response.isSuccessful) {
-                    throw IOException("获取 Studio 卡司失败 (${response.code}): ${body.take(160)}")
-                }
-                parseCastPayload(body)
-            }
-        }
-    }
-
-    suspend fun syncBookCast(
-        bookHash: String,
-        bookUrl: String,
-        cast: List<CharacterCastEntry>,
-        pronunciationMap: Map<String, String> = emptyMap(),
-        studioBaseUrl: String = BreezeTtsConfig.studioBaseUrl,
-        token: String = BreezeTtsConfig.studioToken,
-    ): Result<StudioCastSyncResult> = withContext(Dispatchers.IO) {
-        runCatching {
-            val root = studioRootUrl(studioBaseUrl)
-            if (root.isBlank()) throw IOException("Studio 地址为空")
-            if (bookHash.isBlank()) throw IOException("bookHash 为空")
-            val castArray = JsonArray()
-            cast.forEach { castArray.add(castEntryToJson(it)) }
-            val payload = JsonObject().apply {
-                addProperty("bookHash", bookHash)
-                addProperty("bookUrl", bookUrl)
-                add("cast", castArray)
-                add("pronunciationMap", GSON.toJsonTree(pronunciationMap))
-            }
-            val request = applyStudioToken(
-                Request.Builder()
-                    .url("$root/api/studio/books/$bookHash/cast")
-                    .put(payload.toString().toRequestBody(JSON_MEDIA_TYPE)),
-                token,
-            ).build()
-            transferClient.newCall(request).execute().use { response ->
-                val body = response.body.string()
-                if (!response.isSuccessful) {
-                    throw IOException("同步 Studio 卡司失败 (${response.code}): ${body.take(160)}")
-                }
-                parseCastPayload(body)
-            }
-        }
-    }
-
-    private data class ParsedSegmentRegen(
-        val packVersion: Long,
-        val warnCount: Int,
-        val segment: ChapterPackSegment,
-        val audioUrl: String,
-    )
-
-    private fun parseSegmentRegenBody(
-        body: String,
-        root: String,
-        bookHash: String,
-        contentDigest: String,
-        segmentId: String,
-    ): ParsedSegmentRegen {
-        val rootObj = runCatching { JsonParser.parseString(body) }.getOrNull()
-            ?.takeIf { it.isJsonObject }
-            ?.asJsonObject
-            ?: throw IOException("Studio 返回了无效重生成响应")
-        val packVersion = jsonLong(rootObj, "packVersion") ?: 0L
-        val warnCount = jsonInt(rootObj, "warnCount") ?: 0
-        val segment = rootObj.get("segment")
-            ?.takeIf { it.isJsonObject }
-            ?.let { element ->
-                runCatching { GSON.fromJson(element, ChapterPackSegment::class.java) }.getOrNull()
-            }
-            ?: throw IOException("Studio 重生成响应缺少 segment")
-        val fallbackUrl = "$root/api/studio/packs/$bookHash/$contentDigest" +
-            "/segments/$segmentId.opus?v=$packVersion"
-        val audioUrl = resolveStudioUrl(
-            root = root,
-            rawUrl = jsonString(rootObj, "segmentAudioUrl"),
-            fallback = fallbackUrl,
-        )
-        return ParsedSegmentRegen(
-            packVersion = packVersion,
-            warnCount = warnCount,
-            segment = segment,
-            audioUrl = audioUrl,
-        )
-    }
-
-    private fun resolveStudioUrl(root: String, rawUrl: String, fallback: String): String {
-        val trimmed = rawUrl.trim()
-        if (trimmed.isEmpty()) return fallback
-        if (trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("https://", ignoreCase = true)
-        ) {
-            return trimmed
-        }
-        return if (trimmed.startsWith("/")) "$root$trimmed" else "$root/$trimmed"
-    }
-
-    private fun parseCastPayload(body: String): StudioCastSyncResult {
-        val root = runCatching { JsonParser.parseString(body) }.getOrNull()
-            ?: throw IOException("Studio 返回了无效卡司响应")
-        val rootObj = if (root.isJsonObject) root.asJsonObject else JsonObject()
-        val castArray = when {
-            root.isJsonArray -> root.asJsonArray
-            rootObj.get("cast")?.isJsonArray == true -> rootObj.getAsJsonArray("cast")
-            rootObj.get("entries")?.isJsonArray == true -> rootObj.getAsJsonArray("entries")
-            else -> JsonArray()
-        }
-        val cast = castArray.mapNotNull { element ->
-            runCatching { parseCastEntry(element) }.getOrNull()
-        }
-        val pronunciationMap = LinkedHashMap<String, String>()
-        val pronunciationElement = rootObj.get("pronunciationMap")
-        if (pronunciationElement != null && pronunciationElement.isJsonObject) {
-            for (entry in pronunciationElement.asJsonObject.entrySet()) {
-                val key = entry.key
-                val element = entry.value ?: continue
-                if (key.isBlank() || element.isJsonNull) continue
-                pronunciationMap[key] = runCatching { element.asString }.getOrDefault("")
-            }
-        }
-        return StudioCastSyncResult(cast = cast, pronunciationMap = pronunciationMap)
-    }
-
-    private fun parseCastEntry(element: JsonElement): CharacterCastEntry? {
-        if (!element.isJsonObject) return null
-        val obj = element.asJsonObject
-        val name = jsonString(obj, "name").trim()
-        if (name.isEmpty()) return null
-        val aliases = obj.get("aliases")
-            ?.takeIf { it.isJsonArray }
-            ?.asJsonArray
-            ?.mapNotNull { alias ->
-                if (!alias.isJsonPrimitive) return@mapNotNull null
-                alias.asString.trim().takeIf { it.isNotEmpty() }
-            }
-            .orEmpty()
-        return CharacterCastEntry(
-            name = name,
-            aliases = aliases,
-            gender = jsonString(obj, "gender").ifBlank { "U" },
-            ageGroup = jsonString(obj, "ageGroup").ifBlank { "adult" },
-            persona = jsonString(obj, "persona"),
-            voiceId = jsonString(obj, "voiceId", "voice_id"),
-            voiceName = jsonString(obj, "voiceName"),
-            lockedByUser = jsonBoolean(obj, "lockedByUser"),
-            lineCount = jsonInt(obj, "lineCount") ?: 0,
-            lastSeenChapterIndex = jsonInt(obj, "lastSeenChapterIndex") ?: -1,
-        )
-    }
-
-    /** Serialise a cast entry with both spellings the PC Studio accepts. */
-    private fun castEntryToJson(entry: CharacterCastEntry): JsonObject = JsonObject().apply {
-        addProperty("name", entry.name)
-        add("aliases", GSON.toJsonTree(entry.aliases))
-        addProperty("gender", entry.gender)
-        addProperty("ageGroup", entry.ageGroup)
-        addProperty("persona", entry.persona)
-        addProperty("voiceId", entry.voiceId)
-        addProperty("voice_id", entry.voiceId)
-        addProperty("voiceName", entry.voiceName)
-        addProperty("lockedByUser", entry.lockedByUser)
-        addProperty("lineCount", entry.lineCount)
-        addProperty("lastSeenChapterIndex", entry.lastSeenChapterIndex)
-    }
-
-    private fun jsonString(obj: JsonObject, vararg keys: String): String {
-        for (key in keys) {
-            val element = obj.get(key) ?: continue
-            if (element.isJsonNull || !element.isJsonPrimitive) continue
-            return runCatching { element.asString }.getOrDefault("")
-        }
-        return ""
-    }
-
-    private fun jsonInt(obj: JsonObject, vararg keys: String): Int? {
-        for (key in keys) {
-            val element = obj.get(key) ?: continue
-            if (element.isJsonNull || !element.isJsonPrimitive) continue
-            return runCatching { element.asInt }.getOrNull()
-        }
-        return null
-    }
-
-    private fun jsonLong(obj: JsonObject, vararg keys: String): Long? {
-        for (key in keys) {
-            val element = obj.get(key) ?: continue
-            if (element.isJsonNull || !element.isJsonPrimitive) continue
-            return runCatching { element.asLong }.getOrNull()
-        }
-        return null
-    }
-
-    private fun jsonBoolean(obj: JsonObject, vararg keys: String): Boolean {
-        for (key in keys) {
-            val element = obj.get(key) ?: continue
-            if (element.isJsonNull || !element.isJsonPrimitive) continue
-            return runCatching { element.asBoolean }.getOrDefault(false)
-        }
-        return false
     }
 
     suspend fun getOrFetchSilenceOpus(
@@ -594,4 +378,31 @@ object BreezeStudioClient {
             }.getOrNull()
         }
     }
+}
+
+private fun jsonString(obj: JsonObject, vararg keys: String): String {
+    for (key in keys) {
+        val element = obj.get(key) ?: continue
+        if (element.isJsonNull || !element.isJsonPrimitive) continue
+        return runCatching { element.asString }.getOrDefault("")
+    }
+    return ""
+}
+
+private fun jsonInt(obj: JsonObject, vararg keys: String): Int? {
+    for (key in keys) {
+        val element = obj.get(key) ?: continue
+        if (element.isJsonNull || !element.isJsonPrimitive) continue
+        return runCatching { element.asInt }.getOrNull()
+    }
+    return null
+}
+
+private fun jsonBoolean(obj: JsonObject, vararg keys: String): Boolean {
+    for (key in keys) {
+        val element = obj.get(key) ?: continue
+        if (element.isJsonNull || !element.isJsonPrimitive) continue
+        return runCatching { element.asBoolean }.getOrDefault(false)
+    }
+    return false
 }
