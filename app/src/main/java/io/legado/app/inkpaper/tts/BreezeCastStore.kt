@@ -8,7 +8,7 @@ import java.io.File
 import java.security.MessageDigest
 
 data class CharacterCastEntry(
-    val name: String,
+    val name: String = "",
     val aliases: List<String> = emptyList(),
     val gender: String = "U",
     val ageGroup: String = "adult",
@@ -18,6 +18,10 @@ data class CharacterCastEntry(
     val lockedByUser: Boolean = false,
     val lineCount: Int = 0,
     val lastSeenChapterIndex: Int = -1,
+    val genderConfidence: String = "low",
+    val genderVotes: Map<String, Int> = emptyMap(),
+    val personaTags: List<String> = emptyList(),
+    val castStabilized: Boolean = false,
 )
 
 data class AiCharacterHint(
@@ -130,7 +134,9 @@ class BreezeCastStore(
                 if (!element.isJsonArray) mutableListOf()
                 else {
                     val type = object : TypeToken<List<CharacterCastEntry>>() {}.type
-                    GSON.fromJson<List<CharacterCastEntry>>(element, type)?.toMutableList() ?: mutableListOf()
+                    (GSON.fromJson<List<CharacterCastEntry>>(element, type) ?: emptyList())
+                        .filter { it.name.trim().isNotEmpty() && it.name.trim() !in DISALLOWED_CAST_NAMES }
+                        .toMutableList()
                 }
             }.getOrElse { mutableListOf() }
         } else {
@@ -171,7 +177,7 @@ class BreezeCastStore(
         val catalog = getVoiceCatalog()
         for (raw in remoteEntries) {
             val cleanName = raw.name.trim()
-            if (cleanName.isEmpty()) continue
+            if (cleanName.isEmpty() || cleanName in DISALLOWED_CAST_NAMES) continue
             val incoming = raw.copy(
                 name = cleanName,
                 aliases = raw.aliases.map { it.trim() }
@@ -265,6 +271,19 @@ class BreezeCastStore(
                 voiceName = current.voiceName
             }
         }
+        val mergedVotes = buildMap {
+            for ((k, v) in current.genderVotes.orEmpty()) put(k, v)
+            for ((k, v) in incoming.genderVotes.orEmpty()) put(k, maxOf(get(k) ?: 0, v))
+        }
+        val mergedTags = incoming.personaTags.orEmpty().ifEmpty { current.personaTags.orEmpty() }
+        val confidenceRank = mapOf("low" to 0, "medium" to 1, "high" to 2)
+        val curConf = current.genderConfidence.orEmpty().ifBlank { "low" }
+        val incConf = incoming.genderConfidence.orEmpty().ifBlank { "low" }
+        val mergedConfidence = if ((confidenceRank[incConf] ?: 0) >= (confidenceRank[curConf] ?: 0)) {
+            incConf
+        } else {
+            curConf
+        }
         return current.copy(
             gender = if (incoming.gender.isBlank() || incoming.gender == "U") current.gender else incoming.gender,
             ageGroup = if (incoming.ageGroup.isBlank() || incoming.ageGroup == "adult") current.ageGroup else incoming.ageGroup,
@@ -275,6 +294,10 @@ class BreezeCastStore(
             lineCount = maxOf(current.lineCount, incoming.lineCount),
             lastSeenChapterIndex = maxOf(current.lastSeenChapterIndex, incoming.lastSeenChapterIndex),
             aliases = mergeAliases(current, incoming),
+            genderConfidence = mergedConfidence,
+            genderVotes = mergedVotes,
+            personaTags = mergedTags,
+            castStabilized = current.castStabilized || incoming.castStabilized,
         )
     }
 
@@ -329,6 +352,8 @@ class BreezeCastStore(
             defaultFemaleId = defaultFemaleId,
             defaultElderId = defaultElderId,
             persona = entry.persona,
+            characterName = entry.name,
+            personaTags = entry.personaTags.orEmpty(),
         )
         return entry.copy(voiceId = voiceId, voiceName = nameForVoice(catalog, voiceId))
     }
@@ -371,7 +396,12 @@ class BreezeCastStore(
             if (existingIdx >= 0) {
                 val existing = entries[existingIdx]
                 val validVoiceId = existing.voiceId.takeIf { id ->
-                    id.isNotBlank() && (catalog.isEmpty() || catalog.any { it.voiceId == id })
+                    id.isNotBlank() &&
+                        (catalog.isEmpty() || catalog.any { v ->
+                            v.voiceId == id &&
+                                !isNarratorVoice(v, fallbackVoiceId) &&
+                                (!isSystemAiVoice(v) || isSystemAiCharacter(existing.name, existing.persona, existing.personaTags.orEmpty()))
+                        })
                 } ?: pickVoiceFromCatalog(
                     catalog = catalog,
                     usedEntries = entries,
@@ -381,6 +411,9 @@ class BreezeCastStore(
                     defaultMaleId = defaultMaleId,
                     defaultFemaleId = defaultFemaleId,
                     defaultElderId = defaultElderId,
+                    persona = existing.persona,
+                    characterName = existing.name,
+                    personaTags = existing.personaTags.orEmpty(),
                 )
                 val updated = existing.copy(
                     voiceId = validVoiceId,
@@ -416,6 +449,7 @@ class BreezeCastStore(
                 defaultMaleId = defaultMaleId,
                 defaultFemaleId = defaultFemaleId,
                 defaultElderId = defaultElderId,
+                characterName = cleanName,
             )
             val created = CharacterCastEntry(
                 name = cleanName,
@@ -533,6 +567,7 @@ class BreezeCastStore(
         val entries = loadBookCastLocked(bookUrl)
         val catalog = getVoiceCatalog()
         val lockedEntries = entries.filter { it.lockedByUser }.toMutableList()
+        val chapterUsedVoices = lockedEntries.mapNotNull { it.voiceId.takeIf { id -> id.isNotBlank() } }.toMutableSet()
         for (i in entries.indices) {
             val entry = entries[i]
             if (entry.lockedByUser) continue
@@ -545,10 +580,15 @@ class BreezeCastStore(
                 defaultMaleId = defaultMaleId,
                 defaultFemaleId = defaultFemaleId,
                 defaultElderId = defaultElderId,
+                persona = entry.persona,
+                characterName = entry.name,
+                personaTags = entry.personaTags.orEmpty(),
+                chapterUsedVoices = chapterUsedVoices,
             )
             val updated = entry.copy(voiceId = newId, voiceName = findVoiceName(newId))
             entries[i] = updated
             lockedEntries.add(updated)
+            if (newId.isNotBlank()) chapterUsedVoices.add(newId)
         }
         saveBookCastLocked(bookUrl, entries)
     }
@@ -556,7 +596,13 @@ class BreezeCastStore(
     fun buildCastingRosterForPrompt(narratorId: String, bookUrl: String = ""): String = synchronized(lock) {
         val catalog = getVoiceCatalog()
         if (catalog.isEmpty()) return ""
-        val pool = catalog.filter { it.voiceId != narratorId }.ifEmpty { catalog }
+        val hasModernChar = hasModernCharVoices(catalog)
+        val pool = catalog.filter {
+            !isNarratorVoice(it, narratorId) &&
+                !(hasModernChar && isLegacyVocVoice(it.voiceId))
+        }.ifEmpty {
+            catalog.filter { !isNarratorVoice(it, narratorId) }.ifEmpty { catalog }
+        }
         val sortedPool = pool.sortedWith(
             compareBy<BreezeVoiceProfile>(
                 { if (it.voiceType != "default") 0 else 1 },
@@ -564,15 +610,15 @@ class BreezeCastStore(
             ),
         )
         val males = sortedPool.filter { it.gender == "M" }
-        val maleSelected = (males.filter { it.ageGroup == "elder" }.take(2) +
-            males.filter { it.ageGroup != "elder" }.take(8))
+        val maleSelected = (males.filter { it.ageGroup == "elder" } +
+            males.filter { it.ageGroup != "elder" })
             .distinctBy { it.voiceId }
-            .take(10)
+            .take(20)
         val females = sortedPool.filter { it.gender == "F" }
-        val femaleSelected = (females.filter { it.ageGroup == "elder" }.take(2) +
-            females.filter { it.ageGroup != "elder" }.take(8))
+        val femaleSelected = (females.filter { it.ageGroup == "elder" } +
+            females.filter { it.ageGroup != "elder" })
             .distinctBy { it.voiceId }
-            .take(10)
+            .take(20)
         val neutralSelected = sortedPool.filter { it.gender == "U" }.take(2)
 
         val usedByVoice: Map<String, List<String>> = if (bookUrl.isNotBlank()) {
@@ -612,25 +658,66 @@ class BreezeCastStore(
     ) = synchronized(lock) {
         val entries = loadBookCastLocked(bookUrl)
         val catalog = getVoiceCatalog()
+        val hasModernChar = hasModernCharVoices(catalog)
+        val chapterUsedVoices = entries
+            .filter { it.lockedByUser && it.voiceId.isNotBlank() }
+            .map { it.voiceId }
+            .toMutableSet()
         var changed = false
         for (hint in hints) {
             val clean = sanitizeCharacterName(hint.name) ?: continue
             val idx = entries.indexOfFirst { it.name == clean || it.aliases.contains(clean) }
+            val existingForHint = if (idx >= 0) entries[idx] else null
+            val hintGender = hint.gender.takeIf { it == "M" || it == "F" }
+            // Accumulate this chapter's weighted vote for both directions so the
+            // correction no longer stops working after two lines.
+            val nextGenderVotes = linkedMapOf(
+                "M" to (existingForHint?.genderVotes?.get("M") ?: 0),
+                "F" to (existingForHint?.genderVotes?.get("F") ?: 0),
+            )
+            if (hintGender != null) {
+                nextGenderVotes[hintGender] = (nextGenderVotes[hintGender] ?: 0) + 2
+            }
+            val targetGender = when {
+                existingForHint == null -> hint.gender
+                existingForHint.lockedByUser ->
+                    if (existingForHint.gender in setOf("M", "F")) existingForHint.gender else hint.gender
+                hintGender == null ->
+                    if (existingForHint.gender in setOf("M", "F")) existingForHint.gender else hint.gender
+                existingForHint.gender !in setOf("M", "F") -> hintGender
+                existingForHint.gender == hintGender -> hintGender
+                // Keep the legacy quick correction for unproven low-line roles.
+                existingForHint.lineCount <= 2 -> hintGender
+                // Beyond two lines require a cumulative margin of two votes.
+                (nextGenderVotes[hintGender] ?: 0) >=
+                    ((nextGenderVotes[existingForHint.gender] ?: 0) + 2) -> hintGender
+                else -> existingForHint.gender
+            }
+            val isSysChar = isSystemAiCharacter(
+                clean,
+                existingForHint?.persona?.ifBlank { hint.persona } ?: hint.persona,
+                existingForHint?.personaTags.orEmpty(),
+            )
+            val eligibleUnseenExists = catalog.any { v ->
+                !isNarratorVoice(v, narratorId) &&
+                    (!isSystemAiVoice(v) || isSysChar) &&
+                    !(hasModernChar && isLegacyVocVoice(v.voiceId)) &&
+                    (targetGender == "U" || v.gender == targetGender) &&
+                    v.voiceId !in chapterUsedVoices
+            }
             val validPreferred = hint.preferredVoiceId.takeIf { id ->
-                id.isNotBlank() && id != narratorId && catalog.any { v ->
-                    v.voiceId == id && (hint.gender == "U" || v.gender == hint.gender)
+                id.isNotBlank() && catalog.any { v ->
+                    v.voiceId == id &&
+                        !isNarratorVoice(v, narratorId) &&
+                        (!isSystemAiVoice(v) || isSysChar) &&
+                        !(hasModernChar && isLegacyVocVoice(id) && existingForHint?.voiceId != id) &&
+                        (targetGender == "U" || v.gender == targetGender) &&
+                        (id !in chapterUsedVoices || !eligibleUnseenExists)
                 }
             }
             if (idx >= 0) {
                 val existing = entries[idx]
-                val nextGender = when {
-                    !existing.lockedByUser &&
-                        existing.lineCount <= 2 &&
-                        hint.gender in setOf("M", "F") &&
-                        hint.gender != existing.gender -> hint.gender
-                    existing.gender == "U" && hint.gender != "U" -> hint.gender
-                    else -> existing.gender
-                }
+                val nextGender = targetGender
                 val nextAge = if (existing.ageGroup == "adult" && hint.ageGroup != "adult") hint.ageGroup else existing.ageGroup
                 val nextPersona = existing.persona.ifBlank { hint.persona }
                 val nextLastSeen = if (chapterIndex >= 0) {
@@ -642,14 +729,21 @@ class BreezeCastStore(
                 val currentGenderMismatch = nextGender != "U" &&
                     currentVoiceProfile != null &&
                     currentVoiceProfile.gender != nextGender
+                val currentBlockedVoice = currentVoiceProfile != null && (
+                    isNarratorVoice(currentVoiceProfile, narratorId) ||
+                        (isSystemAiVoice(currentVoiceProfile) && !isSystemAiCharacter(clean, nextPersona, existing.personaTags.orEmpty()))
+                    )
+                val currentSameChapterConflict = existing.voiceId in chapterUsedVoices && eligibleUnseenExists
                 val hasUsableVoice = existing.voiceId.isNotBlank() &&
                     existing.voiceId != narratorId &&
                     (catalog.isEmpty() || currentVoiceProfile != null) &&
-                    !currentGenderMismatch
+                    !currentGenderMismatch &&
+                    !currentBlockedVoice &&
+                    !currentSameChapterConflict
+                val needsRecast = nextGender != existing.gender || !hasUsableVoice
                 val nextVoiceId = when {
                     existing.lockedByUser -> existing.voiceId
-                    hasUsableVoice -> existing.voiceId
-                    else -> validPreferred ?: pickVoiceFromCatalog(
+                    needsRecast -> validPreferred ?: pickVoiceFromCatalog(
                         catalog = catalog,
                         usedEntries = entries,
                         gender = nextGender,
@@ -659,13 +753,26 @@ class BreezeCastStore(
                         defaultFemaleId = defaultFemaleId,
                         defaultElderId = defaultElderId,
                         persona = nextPersona,
+                        characterName = clean,
+                        personaTags = existing.personaTags.orEmpty(),
+                        chapterUsedVoices = chapterUsedVoices,
+                        allowExistingLegacyVoiceId = existing.voiceId,
                     )
+                    else -> existing.voiceId
+                }
+                if (nextVoiceId.isNotBlank()) chapterUsedVoices.add(nextVoiceId)
+                val nextStabilized = if (nextGender != existing.gender) {
+                    false
+                } else {
+                    existing.castStabilized
                 }
                 if (nextGender != existing.gender ||
                     nextAge != existing.ageGroup ||
                     nextPersona != existing.persona ||
                     nextVoiceId != existing.voiceId ||
-                    nextLastSeen != existing.lastSeenChapterIndex
+                    nextLastSeen != existing.lastSeenChapterIndex ||
+                    nextGenderVotes != existing.genderVotes ||
+                    nextStabilized != existing.castStabilized
                 ) {
                     entries[idx] = existing.copy(
                         gender = nextGender,
@@ -674,6 +781,8 @@ class BreezeCastStore(
                         voiceId = nextVoiceId,
                         voiceName = findVoiceName(nextVoiceId),
                         lastSeenChapterIndex = nextLastSeen,
+                        genderVotes = nextGenderVotes.toMap(),
+                        castStabilized = nextStabilized,
                     )
                     changed = true
                 }
@@ -688,7 +797,10 @@ class BreezeCastStore(
                     defaultFemaleId = defaultFemaleId,
                     defaultElderId = defaultElderId,
                     persona = hint.persona,
+                    characterName = clean,
+                    chapterUsedVoices = chapterUsedVoices,
                 )
+                if (voiceId.isNotBlank()) chapterUsedVoices.add(voiceId)
                 entries.add(
                     CharacterCastEntry(
                         name = clean,
@@ -698,6 +810,7 @@ class BreezeCastStore(
                         voiceId = voiceId,
                         voiceName = findVoiceName(voiceId),
                         lastSeenChapterIndex = chapterIndex,
+                        genderVotes = nextGenderVotes.toMap(),
                     ),
                 )
                 changed = true
@@ -715,11 +828,25 @@ class BreezeCastStore(
         defaultFemaleId: String,
         defaultElderId: String,
     ): String {
-        if (ageGroup == "elder" && defaultElderId.isNotBlank()) return defaultElderId
-        if (gender == "F" && defaultFemaleId.isNotBlank()) return defaultFemaleId
-        if (gender == "M" && defaultMaleId.isNotBlank()) return defaultMaleId
-        val nonNarrator = catalog.firstOrNull { it.voiceId != narratorId }?.voiceId
-        return defaultMaleId.ifBlank { defaultFemaleId }.ifBlank { nonNarrator.orEmpty() }.ifBlank { narratorId }
+        val hasModernChar = hasModernCharVoices(catalog)
+        fun isAllowedFallback(voiceId: String): Boolean {
+            if (voiceId.isBlank()) return false
+            val profile = catalog.firstOrNull { it.voiceId == voiceId } ?: return voiceId != narratorId
+            if (isNarratorVoice(profile, narratorId)) return false
+            if (isSystemAiVoice(profile)) return false
+            if (hasModernChar && isLegacyVocVoice(voiceId)) return false
+            return true
+        }
+        if (ageGroup == "elder" && isAllowedFallback(defaultElderId)) return defaultElderId
+        if (gender == "F" && isAllowedFallback(defaultFemaleId)) return defaultFemaleId
+        if (gender == "M" && isAllowedFallback(defaultMaleId)) return defaultMaleId
+        val nonNarrator = catalog.firstOrNull {
+            !isNarratorVoice(it, narratorId) && !isSystemAiVoice(it) && !(hasModernChar && isLegacyVocVoice(it.voiceId))
+        }?.voiceId
+            ?: catalog.firstOrNull { !isNarratorVoice(it, narratorId) }?.voiceId
+        return listOf(defaultMaleId, defaultFemaleId)
+            .firstOrNull { isAllowedFallback(it) }
+            ?: nonNarrator.orEmpty().ifBlank { narratorId }
     }
 
     private fun pickVoiceFromCatalog(
@@ -732,18 +859,48 @@ class BreezeCastStore(
         defaultFemaleId: String,
         defaultElderId: String,
         persona: String = "",
+        characterName: String = "",
+        personaTags: List<String> = emptyList(),
+        chapterUsedVoices: Set<String> = emptySet(),
+        allowExistingLegacyVoiceId: String = "",
     ): String {
         if (catalog.isEmpty()) {
             return routeGenericVoice(catalog, gender, ageGroup, narratorId, defaultMaleId, defaultFemaleId, defaultElderId)
         }
         val usageCounts = usedEntries.groupingBy { it.voiceId }.eachCount()
-        val nonNarratorPool = catalog.filter { it.voiceId != narratorId }.ifEmpty { catalog }
+        val isSysChar = isSystemAiCharacter(characterName, persona, personaTags)
+        val hasModernChar = hasModernCharVoices(catalog)
+
+        var pool = catalog.filter { !isNarratorVoice(it, narratorId) }.ifEmpty { catalog }
+        if (!isSysChar) {
+            val nonSystem = pool.filter { !isSystemAiVoice(it) }
+            if (nonSystem.isNotEmpty()) pool = nonSystem
+        }
+        if (hasModernChar) {
+            val modernPool = pool.filter {
+                !isLegacyVocVoice(it.voiceId) || it.voiceId == allowExistingLegacyVoiceId
+            }
+            if (modernPool.isNotEmpty()) pool = modernPool
+        }
 
         // Strict gender guard: M never falls back to U/F, F never falls back to U/M unless pool is empty.
-        val genderPool = when (gender) {
-            "M" -> nonNarratorPool.filter { it.gender == "M" }.ifEmpty { nonNarratorPool }
-            "F" -> nonNarratorPool.filter { it.gender == "F" }.ifEmpty { nonNarratorPool }
-            else -> nonNarratorPool.filter { it.gender == "U" }.ifEmpty { nonNarratorPool }
+        var genderPool = when (gender) {
+            "M" -> pool.filter { it.gender == "M" }.ifEmpty { pool }
+            "F" -> pool.filter { it.gender == "F" }.ifEmpty { pool }
+            else -> {
+                if (isSysChar) {
+                    pool.filter { isSystemAiVoice(it) || it.gender == "U" }.ifEmpty { pool }
+                } else {
+                    pool.filter { it.gender == "U" && !isSystemAiVoice(it) }.ifEmpty { pool }
+                }
+            }
+        }
+
+        if (ageGroup == "elder") {
+            val elderPool = genderPool.filter { it.ageGroup == "elder" }
+            if (elderPool.isNotEmpty() && elderPool.any { it.voiceId !in chapterUsedVoices }) {
+                genderPool = elderPool
+            }
         }
 
         val personaTraits = listOf(
@@ -753,35 +910,67 @@ class BreezeCastStore(
             listOf("沉稳", "稳重", "低沉", "成熟", "儒雅", "厚实"),
             listOf("苍老", "老者", "长者", "大爷", "老叟", "老爷子"),
             listOf("系统", "机械", "电子", "理性", "客服", "助手"),
+            listOf("粗犷", "浑厚", "豪爽", "大汉", "沙哑", "莽撞", "战将", "豪迈"),
+            listOf("阴柔", "诡谲", "谋士", "城府", "算计", "邪魅", "阴沉", "反派", "狡黠"),
+            listOf("妩媚", "慵懒", "妖女", "戏谑", "风情", "魅惑", "妖娆"),
+            listOf("干练", "利落", "强势", "女强", "飒爽", "英气", "果断"),
+            listOf("儒雅", "书生", "公子", "清润", "温润", "文雅"),
+            listOf("桀骜", "轻狂", "纨绔", "傲慢", "挑衅", "张扬", "嚣张"),
         )
-        val allowDialect = persona.contains("方言") || persona.contains("口音")
+        // BreezeVoiceProfile has no tag field yet, so the persona tags carried by the
+        // cast entry join the persona text and take part in the 12-group matching.
+        val personaText = buildString {
+            if (persona.isNotBlank()) append(persona)
+            if (personaTags.isNotEmpty()) {
+                if (isNotEmpty()) append(' ')
+                append(personaTags.joinToString(" "))
+            }
+        }.trim()
+        val allowDialect = personaText.contains("方言") || personaText.contains("口音")
 
-        val best = genderPool.maxByOrNull { voice ->
-            var score = 0
-            if (voice.voiceType != "default") score += 20
-            if (!allowDialect && !BreezeApiClient.isRegionalDialect(voice.name, voice.description)) {
-                score += 40
-            }
-            if (ageGroup == "elder") {
-                score += if (voice.ageGroup == "elder") 25 else -10
-            } else if (ageGroup == "youth") {
-                if (voice.ageGroup == "youth") score += 15
-                if (voice.ageGroup == "elder") score -= 25
-            } else {
-                if (voice.ageGroup == "elder") score -= 20
-                if (voice.description.contains("奶气") || voice.description.contains("猫娘")) score -= 18
-            }
-            val voiceText = "${voice.name} ${voice.description}"
-            if (persona.isNotBlank()) {
-                for (group in personaTraits) {
-                    if (group.any { persona.contains(it) } && group.any { voiceText.contains(it) }) {
-                        score += 18
+        val best = genderPool.maxWithOrNull(
+            compareBy<BreezeVoiceProfile>(
+                { voice ->
+                    var score = 0
+                    if (voice.voiceType != "default") score += 20
+                    if (!allowDialect && !BreezeApiClient.isRegionalDialect(voice.name, voice.description)) {
+                        score += 40
                     }
-                }
-            }
-            score -= (usageCounts[voice.voiceId] ?: 0) * 25
-            score
-        }
+                    if (ageGroup == "elder") {
+                        if (voice.ageGroup == "elder") {
+                            score += 25
+                        } else {
+                            score -= 10
+                            if (voice.voiceId in MATURE_ADULT_FALLBACK_IDS ||
+                                listOf("沉稳", "成熟", "温润", "冷峻").any { "${voice.name} ${voice.description}".contains(it) }
+                            ) {
+                                score += 8
+                            }
+                        }
+                    } else if (ageGroup == "youth") {
+                        if (voice.ageGroup == "youth") score += 15
+                        if (voice.ageGroup == "elder") score -= 25
+                    } else {
+                        if (voice.ageGroup == "elder") score -= 20
+                        if (voice.description.contains("奶气") || voice.description.contains("猫娘")) score -= 18
+                    }
+                    val voiceText = "${voice.name} ${voice.description}"
+                    if (personaText.isNotBlank()) {
+                        for (group in personaTraits) {
+                            if (group.any { personaText.contains(it) } && group.any { voiceText.contains(it) }) {
+                                score += 18
+                            }
+                        }
+                    }
+                    if (voice.voiceId in chapterUsedVoices) {
+                        score -= 1000
+                    }
+                    score -= (usageCounts[voice.voiceId] ?: 0) * 15
+                    score
+                },
+                { voice -> -(usageCounts[voice.voiceId] ?: 0) },
+            ),
+        )
         return best?.voiceId ?: routeGenericVoice(
             catalog, gender, ageGroup, narratorId, defaultMaleId, defaultFemaleId, defaultElderId,
         )
@@ -791,6 +980,60 @@ class BreezeCastStore(
         const val NARRATOR_SPEAKER = "旁白"
 
         private const val CLOUD_PROFILE_ID = "cloud"
+
+        private val DISALLOWED_CAST_NAMES = setOf(
+            "旁白", "人物对白", "未知", "对白", "匿名", "叙述",
+        )
+
+        private val MATURE_ADULT_FALLBACK_IDS = setOf(
+            "char_m_adult_uncle",
+            "char_m_adult_cold",
+            "char_f_adult_capable",
+            "char_f_adult_gentle",
+        )
+
+        private val SYSTEM_AI_MARKERS = listOf(
+            "系统", "机械", "电子", "ai", "提示音", "播报", "智脑", "人工智能", "天道提示", "面板",
+        )
+
+        private val STRICT_RULE_INVALID_EXACT = setOf("又", "边", "那", "难")
+
+        private val STRICT_RULE_NON_NAME_FRAGMENTS = listOf(
+            "诧异", "解释", "立即", "继续", "试探", "摇头", "转口", "深吸",
+            "放缓", "语速", "随后", "这时候", "但是", "按理", "直接", "隔门",
+            "你知", "第二次", "口气",
+        )
+
+        fun isNarratorVoice(voice: BreezeVoiceProfile, narratorId: String = ""): Boolean {
+            if (narratorId.isNotBlank() && voice.voiceId == narratorId) return true
+            val loweredId = voice.voiceId.lowercase()
+            if (loweredId.startsWith("narr_") || loweredId.contains("narrator")) return true
+            if (voice.name.contains("旁白")) return true
+            return false
+        }
+
+        fun isSystemAiVoice(voice: BreezeVoiceProfile): Boolean {
+            if (voice.voiceId == "char_u_system_ai") return true
+            val text = "${voice.name} ${voice.description}".lowercase()
+            return listOf("系统", "机械", "电子", "ai").any { text.contains(it) }
+        }
+
+        fun isSystemAiCharacter(
+            name: String,
+            persona: String = "",
+            tags: List<String> = emptyList(),
+        ): Boolean {
+            val combined = "$name $persona ${tags.joinToString(" ")}".lowercase()
+            return SYSTEM_AI_MARKERS.any { combined.contains(it) }
+        }
+
+        fun hasModernCharVoices(catalog: List<BreezeVoiceProfile>): Boolean {
+            return catalog.any { it.voiceId.lowercase().startsWith("char_") }
+        }
+
+        fun isLegacyVocVoice(voiceId: String): Boolean {
+            return voiceId.lowercase().startsWith("voc_")
+        }
 
         private val INVALID_SPEAKERS = setOf(
             "旁白", "叙述", "叙述者", "作者", "未知", "匿名", "众人", "大家", "有人", "某人",
@@ -809,14 +1052,19 @@ class BreezeCastStore(
             "口音", "语气", "神色", "表情", "声音", "电视", "广播", "手机", "内心", "心里",
         )
 
-        fun sanitizeCharacterName(raw: String?): String? {
+        fun sanitizeCharacterName(raw: String?, strictRule: Boolean = false): String? {
             if (raw.isNullOrBlank()) return null
             val cleaned = raw.trim()
                 .trim('"', '“', '”', '「', '」', '『', '』', '：', ':', '，', ',', '。', ' ', '\t', '(', ')', '（', '）')
-            if (cleaned.length !in 1..5) return null
+            val maxLen = if (strictRule) 4 else 8
+            if (cleaned.length !in 1..maxLen) return null
             if (cleaned in INVALID_SPEAKERS) return null
             if (SPEECH_VERB_SUFFIXES.any { cleaned.endsWith(it) }) return null
             if (NON_NAME_FRAGMENTS.any { cleaned.contains(it) }) return null
+            if (strictRule) {
+                if (cleaned in STRICT_RULE_INVALID_EXACT) return null
+                if (STRICT_RULE_NON_NAME_FRAGMENTS.any { cleaned.contains(it) }) return null
+            }
             if (cleaned.all { it.isDigit() || !it.isLetter() }) return null
             return cleaned
         }

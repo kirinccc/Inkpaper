@@ -315,6 +315,251 @@ class BreezeDirectorCastingTest {
         assertEquals("笑", second.vocal)
     }
 
+    // --------------------------------------------------------- T17: Android P0 sync
+
+    @Test
+    fun `castStore enforces same chapter mutex isolation and schema roundtrip`() {
+        val castDir = tempFolder.newFolder("breeze_cast_t17")
+        val store = BreezeCastStore { castDir }
+        store.saveVoiceCatalog(
+            listOf(
+                voice("narr_male_steady", "旁白·沉稳", "M", "说书人"),
+                voice("voc_narrator_male", "旧旁白男", "M", "旧旁白"),
+                voice("voc_youth_male", "旧青年男", "M", "旧版男声"),
+                voice("char_m_youth_bright", "少年·明朗", "M", "青年男声"),
+                voice("char_m_adult_cold", "冷峻·成年", "M", "成年冷峻男声"),
+                voice("char_u_system_ai", "系统·机械", "U", "冷静机械电子系统"),
+            ),
+        )
+        val bookUrl = "https://example.com/book/t17_mutex"
+
+        // Same-chapter two new male characters with identical preferredVoiceId must diverge,
+        // and non-system U character "鬼脸" must never receive char_u_system_ai,
+        // while legacy voc_* and narrator voices must not be chosen when char_* exist.
+        store.upsertAiCharacters(
+            bookUrl = bookUrl,
+            hints = listOf(
+                AiCharacterHint(name = "甲", gender = "M", preferredVoiceId = "char_m_youth_bright"),
+                AiCharacterHint(name = "乙", gender = "M", preferredVoiceId = "char_m_youth_bright"),
+                AiCharacterHint(name = "鬼脸", gender = "U", preferredVoiceId = "char_u_system_ai"),
+                AiCharacterHint(name = "系统", gender = "U", preferredVoiceId = "char_u_system_ai"),
+            ),
+            narratorId = "narr_male_steady",
+            defaultMaleId = "char_m_youth_bright",
+            defaultFemaleId = "",
+            defaultElderId = "",
+        )
+
+        val entries = store.getBookCast(bookUrl).associateBy { it.name }
+        assertEquals("char_m_youth_bright", entries.getValue("甲").voiceId)
+        assertEquals("char_m_adult_cold", entries.getValue("乙").voiceId)
+        assertNotEquals("char_u_system_ai", entries.getValue("鬼脸").voiceId)
+        assertEquals("char_u_system_ai", entries.getValue("系统").voiceId)
+        assertFalse(entries.values.any { it.voiceId == "voc_narrator_male" || it.voiceId == "voc_youth_male" })
+
+        val roster = store.buildCastingRosterForPrompt(narratorId = "narr_male_steady", bookUrl = bookUrl)
+        assertFalse(roster.contains("voc_narrator_male"))
+        assertFalse(roster.contains("voc_youth_male"))
+
+        // Roundtrip new schema fields through mergeRemoteCast & exportBookCastJson.
+        val merged = store.mergeRemoteCast(
+            bookUrl = bookUrl,
+            remoteEntries = listOf(
+                CharacterCastEntry(
+                    name = "甲",
+                    gender = "M",
+                    voiceId = "char_m_youth_bright",
+                    genderConfidence = "high",
+                    genderVotes = mapOf("M" to 5, "F" to 0),
+                    personaTags = listOf("明朗", "少年"),
+                    castStabilized = true,
+                ),
+            ),
+        ).associateBy { it.name }
+        val roundtripped = merged.getValue("甲")
+        assertEquals("high", roundtripped.genderConfidence)
+        assertEquals(mapOf("M" to 5, "F" to 0), roundtripped.genderVotes)
+        assertEquals(listOf("明朗", "少年"), roundtripped.personaTags)
+        assertTrue(roundtripped.castStabilized)
+        val exported = store.exportBookCastJson(bookUrl)
+        assertTrue(exported.contains("genderConfidence"))
+        assertTrue(exported.contains("castStabilized"))
+
+        // Hardened parser skips object-positioned names and strict rule names.
+        val objSeg = dialogueSegment(
+            raw = "他牵着苏晴的手说道：“跟我走。”",
+            knownCharacters = setOf("苏晴"),
+        )
+        assertNotEquals("苏晴", objSeg.speaker)
+        assertEquals(null, BreezeCastStore.sanitizeCharacterName("萧筱默诧异", strictRule = true))
+    }
+
+    // ------------------------------------------------- T14-T16: Batch 4C sync
+
+    @Test
+    fun `castStore matches the twelve persona groups including rough sly charm capable`() {
+        val castDir = tempFolder.newFolder("breeze_cast_personas")
+        val store = BreezeCastStore { castDir }
+        store.saveVoiceCatalog(
+            listOf(
+                voice("v_narrator", "旁白·低沉", "M", "沉稳旁白"),
+                voice("v_m_plain", "普通男声", "M", "普通的成年男声"),
+                voice("v_m_rough", "粗犷·豪迈大汉", "M", "沙哑粗犷的成年男声"),
+                voice("v_m_sly", "阴柔·谋士", "M", "阴沉诡谲的成年男声"),
+                voice("v_m_scholar", "儒雅·书生", "M", "温润清润的成年男声"),
+                voice("v_m_arrogant", "桀骜·轻狂", "M", "傲慢张扬的成年男声"),
+                voice("v_f_plain", "普通女声", "F", "普通的成年女声"),
+                voice("v_f_charm", "妩媚·妖娆", "F", "慵懒妩媚的成年女声"),
+                voice("v_f_capable", "干练·女强", "F", "利落果断的成年女声"),
+            ),
+        )
+        val bookUrl = "https://example.com/book/persona_traits"
+
+        store.upsertAiCharacters(
+            bookUrl = bookUrl,
+            hints = listOf(
+                AiCharacterHint(name = "秦猛", gender = "M", persona = "粗犷豪迈"),
+                AiCharacterHint(name = "沈谋", gender = "M", persona = "阴柔诡谲"),
+                AiCharacterHint(name = "苏媚", gender = "F", persona = "妩媚妖娆"),
+                AiCharacterHint(name = "顾飒", gender = "F", persona = "干练女强"),
+                AiCharacterHint(name = "文清", gender = "M", persona = "儒雅书生"),
+                AiCharacterHint(name = "张扬", gender = "M", persona = "桀骜轻狂"),
+            ),
+            narratorId = "v_narrator",
+            defaultMaleId = "v_m_plain",
+            defaultFemaleId = "v_f_plain",
+            defaultElderId = "",
+        )
+
+        val entries = store.getBookCast(bookUrl).associateBy { it.name }
+        assertEquals("v_m_rough", entries.getValue("秦猛").voiceId)
+        assertEquals("v_m_sly", entries.getValue("沈谋").voiceId)
+        assertEquals("v_f_charm", entries.getValue("苏媚").voiceId)
+        assertEquals("v_f_capable", entries.getValue("顾飒").voiceId)
+        assertEquals("v_m_scholar", entries.getValue("文清").voiceId)
+        assertEquals("v_m_arrogant", entries.getValue("张扬").voiceId)
+
+        // personaTags enrich the persona text when the voice profile has no tags.
+        val taggedBook = "https://example.com/book/persona_tags_fallback"
+        store.mergeRemoteCast(
+            bookUrl = taggedBook,
+            remoteEntries = listOf(
+                CharacterCastEntry(
+                    name = "石猛",
+                    gender = "M",
+                    voiceId = "",
+                    personaTags = listOf("粗犷"),
+                ),
+            ),
+        )
+        store.upsertAiCharacters(
+            bookUrl = taggedBook,
+            hints = listOf(AiCharacterHint(name = "石猛", gender = "M")),
+            narratorId = "v_narrator",
+            defaultMaleId = "v_m_plain",
+            defaultFemaleId = "v_f_plain",
+            defaultElderId = "",
+        )
+        assertEquals(
+            "v_m_rough",
+            store.getBookCast(taggedBook).first { it.name == "石猛" }.voiceId,
+        )
+    }
+
+    @Test
+    fun `castStore flips gender by cumulative votes beyond two lines and respects locks`() {
+        val castDir = tempFolder.newFolder("breeze_cast_votes")
+        val store = BreezeCastStore { castDir }
+        store.saveVoiceCatalog(
+            listOf(
+                voice("v_narrator", "旁白·低沉", "M", "沉稳旁白"),
+                voice("v_m1", "男声·沉稳", "M", "沉稳的成年男声"),
+                voice("v_f1", "女声·清柔", "F", "清柔的成年女声"),
+            ),
+        )
+        val bookUrl = "https://example.com/book/gender_votes"
+        store.mergeRemoteCast(
+            bookUrl = bookUrl,
+            remoteEntries = listOf(
+                CharacterCastEntry(
+                    name = "秦墨",
+                    gender = "M",
+                    voiceId = "v_m1",
+                    voiceName = "男声·沉稳",
+                    lineCount = 5,
+                    genderVotes = mapOf("M" to 0, "F" to 0),
+                ),
+                CharacterCastEntry(
+                    name = "裴照",
+                    gender = "M",
+                    voiceId = "v_m1",
+                    voiceName = "男声·沉稳",
+                    lineCount = 5,
+                    genderVotes = mapOf("M" to 3, "F" to 0),
+                ),
+                CharacterCastEntry(
+                    name = "萧决",
+                    gender = "M",
+                    voiceId = "v_m1",
+                    voiceName = "男声·沉稳",
+                    lockedByUser = true,
+                    lineCount = 5,
+                    genderVotes = mapOf("M" to 0, "F" to 0),
+                ),
+            ),
+        )
+
+        store.upsertAiCharacters(
+            bookUrl = bookUrl,
+            hints = listOf(
+                AiCharacterHint(name = "秦墨", gender = "F", preferredVoiceId = "v_f1"),
+            ),
+            narratorId = "v_narrator",
+            defaultMaleId = "v_m1",
+            defaultFemaleId = "v_f1",
+            defaultElderId = "",
+        )
+        val flipped = store.getBookCast(bookUrl).first { it.name == "秦墨" }
+        assertEquals("F", flipped.gender)
+        assertEquals("v_f1", flipped.voiceId)
+        assertEquals("女声·清柔", flipped.voiceName)
+        assertEquals(5, flipped.lineCount)
+        assertTrue(flipped.genderVotes.getValue("F") >= flipped.genderVotes.getValue("M") + 2)
+        assertFalse(flipped.castStabilized)
+
+        // One opposing hint is not enough while the cumulative margin is < 2.
+        store.upsertAiCharacters(
+            bookUrl = bookUrl,
+            hints = listOf(
+                AiCharacterHint(name = "裴照", gender = "F", preferredVoiceId = "v_f1"),
+            ),
+            narratorId = "v_narrator",
+            defaultMaleId = "v_m1",
+            defaultFemaleId = "v_f1",
+            defaultElderId = "",
+        )
+        val guarded = store.getBookCast(bookUrl).first { it.name == "裴照" }
+        assertEquals("M", guarded.gender)
+        assertEquals("v_m1", guarded.voiceId)
+        assertEquals(2, guarded.genderVotes.getValue("F"))
+
+        // A user lock is never broken by the accumulated votes.
+        store.upsertAiCharacters(
+            bookUrl = bookUrl,
+            hints = listOf(
+                AiCharacterHint(name = "萧决", gender = "F", preferredVoiceId = "v_f1"),
+            ),
+            narratorId = "v_narrator",
+            defaultMaleId = "v_m1",
+            defaultFemaleId = "v_f1",
+            defaultElderId = "",
+        )
+        val locked = store.getBookCast(bookUrl).first { it.name == "萧决" }
+        assertEquals("M", locked.gender)
+        assertEquals("v_m1", locked.voiceId)
+        assertTrue(locked.lockedByUser)
+    }
+
     // ------------------------------------------------------------------- helpers
 
     private fun voice(

@@ -25,15 +25,19 @@ object BreezeScriptParser {
     )
 
     private val femaleCues = listOf(
-        "她", "少女", "女子", "姑娘", "妇人", "美妇", "师姐", "师妹", "公主", "小姐", "老娘", "娘子", "御姐", "姐姐", "大姐",
-        "妈", "女帝", "仙子", "丫鬟",
+        "她", "少女", "女子", "姑娘", "妇人", "美妇", "师姐", "师妹", "公主", "小姐",
+        "大娘", "阿娘", "老娘", "娘亲", "娘子", "御姐", "姐姐", "大姐", "妈妈", "女帝", "仙子", "丫鬟",
     )
     private val maleCues = listOf(
-        "他", "少年", "青年", "男子", "大汉", "壮汉", "老夫", "师兄", "师弟", "公子", "少爷", "爹", "爸", "哥", "老者", "长老",
+        "他", "少年", "青年", "男子", "大汉", "壮汉", "老夫", "师兄", "师弟", "师哥",
+        "公子", "少爷", "大哥", "哥哥", "老爹", "爹爹", "阿爸", "爸爸", "老者", "长老",
     )
     private val elderCues = listOf("老者", "老人", "老道", "老妪", "长老", "老夫", "老太", "太奶", "老爷子")
     private val objectPronounCuePattern = Regex(
-        """(?:看|望|向|对|朝|给|把|被|同|和|跟|替|冲|问|答)(?:了|过|着)?\s*(?:她|他)""",
+        """(?:看|望|向|对|朝|给|把|被|同|和|跟|替|冲|问|答|牵|扶|拉|推|抱|盯|瞥|拍|拦|救|杀|追|叫|唤|劝|骂|打|瞪|扫)(?:了|过|着)?\s*(?:她|他)""",
+    )
+    private val objectPrepositionPrefixPattern = Regex(
+        """(?:看|望|向|对|朝|给|把|被|同|和|跟|替|冲|问|答|牵|扶|拉|推|抱|盯|瞥|拍|拦|救|杀|追|叫|唤|劝|骂|打|瞪|扫)(?:了|过|着)?\s*$""",
     )
 
     private val speechVerbsPattern = Regex(
@@ -300,16 +304,33 @@ object BreezeScriptParser {
 
         for (ctx in searchOrder) {
             if (ctx.isBlank()) continue
-            val knownMatch = knownCharacters
-                .filter { it.isNotBlank() && ctx.contains(it) }
-                .maxByOrNull { ctx.lastIndexOf(it) }
-            if (knownMatch != null) {
-                detectedSpeaker = knownMatch
+            var bestPos = -1
+            var bestLen = -1
+            var bestKnown: String? = null
+            for (name in knownCharacters) {
+                if (name.isBlank() || !ctx.contains(name)) continue
+                var searchEnd = ctx.length
+                while (searchEnd > 0) {
+                    val pos = ctx.lastIndexOf(name, searchEnd - 1)
+                    if (pos < 0) break
+                    if (!objectPrepositionPrefixPattern.containsMatchIn(ctx.substring(0, pos))) {
+                        if (pos > bestPos || (pos == bestPos && name.length > bestLen)) {
+                            bestPos = pos
+                            bestLen = name.length
+                            bestKnown = name
+                        }
+                        break
+                    }
+                    searchEnd = pos
+                }
+            }
+            if (bestKnown != null) {
+                detectedSpeaker = bestKnown
                 break
             }
             val verbMatch = speechVerbsPattern.findAll(ctx).lastOrNull()
             val candidate = verbMatch?.groupValues?.getOrNull(1)
-            val sanitized = BreezeCastStore.sanitizeCharacterName(candidate)
+            val sanitized = BreezeCastStore.sanitizeCharacterName(candidate, strictRule = true)
             if (sanitized != null) {
                 detectedSpeaker = sanitized
                 break
@@ -329,7 +350,7 @@ object BreezeScriptParser {
             inferGenderFromContext(
                 context = afterContext,
                 nearestAtEnd = false,
-                ignoreObjectPronouns = false,
+                ignoreObjectPronouns = true,
             )
         }
         val age = if (elderCues.any { beforeContext.contains(it) }) {
