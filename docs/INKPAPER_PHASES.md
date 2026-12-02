@@ -121,7 +121,7 @@
 
 ## Stage 1–4（2026-11-29）：多角色离线 AI 有声书系统（已完成）
 
-- **PC 端 Breeze Studio 网关**（`tools/breeze-studio`）：
+- **PC 端 Breeze Studio 网关**（原 `tools/breeze-studio`，已拆分至独立仓库 [`Breeze_AudioBook_Studio`](https://github.com/kirinccc/Breeze_AudioBook_Studio)）：
   - 接入 `Breeze-TTS-2.cpp`（`.breeze` 声纹克隆、智能 CFG 路由与实时抢占）及 OpenAI 兼容可插拔 `TtsProvider`；
   - 实现有状态整章导演、UTF-16 偏移精准切分、多音字隔离、分层语速/可选 ASR 质检与 48 kHz Ogg/Opus 后期处理；
   - 提供 SQLite 断点续传后台队列、ZIP/ETag 分发、单句重生成与零构建单页精修 WebUI（`app/web/index.html`）。
@@ -129,7 +129,7 @@
   - 支持云端 Breeze / 本地 Studio 网关一键切换、免云端 Key 播放及专用无 Cronet OkHttp 客户端（`BreezeStudioClient`、`BreezeTtsConfig`）；
   - 独立 `noBackupFilesDir` 章节包存储（`BreezeChapterPackStore`、`BreezeContentDigest`、`BreezePackManager`），命中离线包断网秒播、段中起播与 PageView/段落流高亮对齐；
   - 支持批量限速推送后续 10/30 章、增量同步、Wi-Fi 静默预拉、按书存储清理与无竞态单句热替换。
-- **文档与测试**：新增 `tools/breeze-studio/README.md`，更新 `README.md` 中文说明，并补齐 PC 端与 Android 端 Stage 1–4 单元测试。
+- **文档与测试**：新增 PC Studio 使用文档（已随拆仓迁至独立仓库 [`Breeze_AudioBook_Studio`](https://github.com/kirinccc/Breeze_AudioBook_Studio)），更新 `README.md` 中文说明，并补齐 PC 端与 Android 端 Stage 1–4 单元测试。
 
 ---
 
@@ -138,10 +138,17 @@
 - **Breeze Studio 配音导演与合成性能优化**：
   - 增强导演归因与选角稳定性：支持未闭合对话引号容错、拓展言说动词与前后文近邻性别推理（屏蔽宾语代词干扰）、严格英文性别词边界匹配、LLM 请求超时/重试配置与截断 JSON 对象恢复，并支持重置未锁定角色音色与防止旧快照覆盖已演进卡司（`director.py`、`cast_store.py`、`voice_store.py`、`BreezeAiDirector.kt`、`BreezeCastStore.kt`、`BreezeScriptParser.kt`、`BreezePackManager.kt`、`BreezeApiClient.kt`）；
   - 提升合成并发与质检吞吐：新增加权 GPU 槽位预算（`tts_parallel_slots`）实现合成与 FFmpeg 编码流水线重叠，新增 Ogg/Opus 头部直读时长免重解码（`ogg_opus_duration_ms`），优化短句语速上限阈值并记录 `directorMode` 与 WebUI「仅看对话句」筛选；
-  - 新增标准 18 音色一键批量烘焙脚本 `tools/breeze-studio/scripts/bake_default_voices.py` 及个人干声克隆规范文档，兼容非 ASCII 音色名上游注册，并补充 `test_director_casting.py`、`test_perf_tier1.py`、`BreezeDirectorCastingTest.kt` 等回归测试。
+  - 新增标准 18 音色一键批量烘焙脚本 `scripts/bake_default_voices.py`（已迁至独立仓库 [`Breeze_AudioBook_Studio`](https://github.com/kirinccc/Breeze_AudioBook_Studio)）及个人干声克隆规范文档，兼容非 ASCII 音色名上游注册，并补充 `test_director_casting.py`、`test_perf_tier1.py`、`BreezeDirectorCastingTest.kt` 等回归测试。
 - **阅读器滚动翻页、段落模式与标题排版修复**：
   - 修复滚动阅读边界卡顿与跨章状态错乱：滚动靠近章界时主动补发邻章加载（`ensureAdjacentChapterLoaded`），优化跨章 `pageOffset` 有界推进与点击下一页防归零卡死（`ReadBook.kt`、`ContentTextView.kt`、`ScrollPageDelegate.kt`、`TextPageFactory.kt`）；
   - 优化滚动模式下章节结尾与标题上下默认留白，并新增默认标题字号增量迁移（`+6sp`，`TitleTypographyVersion`）与更多排版抽屉「标题字号」滑块（`TextChapterLayout.kt`、`ChapterProvider.kt`、`ReadBookConfig.kt`、`readConfig.json`、`InkMoreTypographySheet.kt`）；
   - 在快捷设置切换翻页方式时同步退出段落阅读模式并刷新视图与状态栏提示（`ReadBookActivity.kt`、`InkReaderOverlay.kt`），并补充滚动跨章、留白、模式切换与标题排版单元测试。
 - **书源校验可控中断**：
   - `InkBookSourcesViewModel` 与 `InkBookSourcesScreen` 接入 `Debug` 校验会话监听与「停止校验」操作按钮，补充 `InkBookSourcesCheckContractTest.kt`。
+
+---
+
+## 2026-12-02：双仓拆分（Phase 1：PC Studio 独立建仓）（已完成）
+
+- **独立 PC 端仓库**：通过 `git subtree split` 保留完整提交历史，将原 `tools/breeze-studio/` 与 `docs/BREEZE_DIRECTOR_SPEC_V2_HANDOFF.md` 拆分迁移至独立仓库 [`Breeze_AudioBook_Studio`](https://github.com/kirinccc/Breeze_AudioBook_Studio)。
+- **仓库职责解耦**：原 `Inkpaper` 仓库移除已跟踪的 `tools/breeze-studio/` 与 PC 交接文档，定位收敛为 Android 端阅读器与通过 InkPaper Sync Protocol v1 对接独立 PC Studio 的离线有声书终端。
