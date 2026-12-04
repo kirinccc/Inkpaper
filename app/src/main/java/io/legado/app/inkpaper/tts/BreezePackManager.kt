@@ -44,6 +44,14 @@ data class SyncPacksResult(
     val failedCount: Int,
 )
 
+data class SyncAllBooksResult(
+    val syncedBooks: Int,
+    val downloadedChapters: Int,
+    val upToDateChapters: Int,
+    val failedBooks: Int,
+    val failedChapters: Int,
+)
+
 private fun StudioChapterStatus.isDownloadable(localVersionLookup: (String) -> Long): Boolean {
     if (status != "ready") return false
     if (contentDigest.isBlank()) return false
@@ -105,54 +113,97 @@ object BreezePackManager {
             .filter { !it.isVolume && it.index >= startChapterIndex }
             .take(count.coerceAtLeast(0))
             .toList()
-        val bookSource = appDb.bookSourceDao.getBookSource(book.origin)
+        pushSelectedChapters(
+            book = book,
+            chapters = targets,
+            skipRemoteHandled = false,
+            remoteStatuses = null,
+            rateLimitMs = rateLimitMs,
+            onProgress = onProgress,
+        )
+    }
+
+    suspend fun pushSelectedChapters(
+        book: Book,
+        chapters: List<BookChapter>,
+        skipRemoteHandled: Boolean = false,
+        remoteStatuses: List<StudioChapterStatus>? = null,
+        rateLimitMs: Long = 650L,
+        onProgress: (BatchPushProgress) -> Unit = {},
+    ): BatchPushResult = withContext(Dispatchers.IO) {
+        val targets = chapters
+            .filter { !it.isVolume }
+            .distinctBy { it.index }
+            .sortedBy { it.index }
+        if (targets.isEmpty()) {
+            return@withContext BatchPushResult(0, 0, 0)
+        }
+        val allChapters = appDb.bookChapterDao.getChapterList(book.bookUrl)
+        val nextUrlByIndex = allChapters.associate { it.index to it.url }
         val bookHash = BreezeContentDigest.bookHash(book.bookUrl)
+        val bookSource = appDb.bookSourceDao.getBookSource(book.origin)
         val store = BreezeChapterPackStore.instance
+        val remoteHandledIndices = if (skipRemoteHandled) {
+            val statuses = remoteStatuses
+                ?: BreezeStudioClient.getBookChaptersStatus(bookHash, fastProbe = true)
+                    .getOrNull()
+                    .orEmpty()
+            statuses.asSequence()
+                .filter { isRemoteStatusReady(it.status) || isRemoteStatusSynthesizing(it.status) }
+                .map { it.chapterIndex }
+                .toSet()
+        } else {
+            emptySet()
+        }
         var submitted = 0
         var skipped = 0
         var failed = 0
         for ((position, chapter) in targets.withIndex()) {
-            currentCoroutineContext().ensureActive()
             try {
-                val rawContent = readChapterContent(
-                    book = book,
-                    chapter = chapter,
-                    bookSource = bookSource,
-                    nextChapterUrl = allChapters.firstOrNull { it.index == chapter.index + 1 }?.url,
-                    rateLimitMs = rateLimitMs,
-                ) ?: throw IOException("章节内容为空: ${chapter.title}")
-                val paragraphs = ContentProcessor.get(book)
-                    .getContent(book, chapter, rawContent, includeTitle = true)
-                    .toString()
-                    .split("\n")
-                    .filter { it.isNotEmpty() }
-                if (paragraphs.isEmpty()) throw IOException("章节没有可朗读内容: ${chapter.title}")
-                val digestResult = BreezeContentDigest.computeContentDigest(paragraphs, chapter.title)
-                if (store.hasValidPack(bookHash, digestResult.contentDigest)) {
+                if (chapter.index in remoteHandledIndices) {
                     skipped++
                 } else {
-                    BreezeStudioClient.submitChapters(
-                        bookUrl = book.bookUrl,
-                        bookHash = bookHash,
-                        bookTitle = book.name,
-                        chapters = listOf(
-                            StudioChapterSubmitPayload(
-                                chapterIndex = chapter.index,
-                                chapterUrl = chapter.url,
-                                title = chapter.title,
-                                paragraphs = paragraphs,
-                                contentDigest = digestResult.contentDigest,
-                                includesTitle = digestResult.includesTitle,
+                    val rawContent = readChapterContent(
+                        book = book,
+                        chapter = chapter,
+                        bookSource = bookSource,
+                        nextChapterUrl = nextUrlByIndex[chapter.index + 1],
+                        rateLimitMs = rateLimitMs,
+                    ) ?: throw IOException("章节内容为空: ${chapter.title}")
+                    val paragraphs = ContentProcessor.get(book)
+                        .getContent(book, chapter, rawContent, includeTitle = true)
+                        .toString()
+                        .split("\n")
+                        .filter { it.isNotEmpty() }
+                    if (paragraphs.isEmpty()) throw IOException("章节没有可朗读内容: ${chapter.title}")
+                    val digestResult = BreezeContentDigest.computeContentDigest(paragraphs, chapter.title)
+                    if (store.hasValidPack(bookHash, digestResult.contentDigest)) {
+                        skipped++
+                    } else {
+                        BreezeStudioClient.submitChapters(
+                            bookUrl = book.bookUrl,
+                            bookHash = bookHash,
+                            bookTitle = book.name,
+                            chapters = listOf(
+                                StudioChapterSubmitPayload(
+                                    chapterIndex = chapter.index,
+                                    chapterUrl = chapter.url,
+                                    title = chapter.title,
+                                    paragraphs = paragraphs,
+                                    contentDigest = digestResult.contentDigest,
+                                    includesTitle = digestResult.includesTitle,
+                                ),
                             ),
-                        ),
-                    ).getOrThrow()
-                    submitted++
+                        ).getOrThrow()
+                        submitted++
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 failed++
             }
+            currentCoroutineContext().ensureActive()
             onProgress(
                 BatchPushProgress(
                     current = position + 1,
@@ -167,12 +218,72 @@ object BreezePackManager {
         BatchPushResult(submittedCount = submitted, skippedCount = skipped, failedCount = failed)
     }
 
+    suspend fun ensureBookChaptersLoaded(book: Book): Result<List<BookChapter>> =
+        withContext(Dispatchers.IO) {
+            val cached = appDb.bookChapterDao.getChapterList(book.bookUrl)
+            if (cached.isNotEmpty()) {
+                return@withContext Result.success(cached)
+            }
+            try {
+                if (book.isLocal) {
+                    val toc = LocalBook.getChapterList(book)
+                    if (toc.isEmpty()) {
+                        return@withContext Result.failure(IOException("本地书籍目录为空"))
+                    }
+                    appDb.bookChapterDao.delByBook(book.bookUrl)
+                    appDb.bookChapterDao.insert(*toc.toTypedArray())
+                    appDb.bookDao.update(
+                        book.copy(
+                            totalChapterNum = toc.size,
+                            latestChapterTitle = toc.lastOrNull()?.title ?: book.latestChapterTitle,
+                        ),
+                    )
+                    Result.success(toc)
+                } else {
+                    val source = appDb.bookSourceDao.getBookSource(book.origin)
+                        ?: return@withContext Result.failure(
+                            IOException("未找到对应书源，无法加载目录"),
+                        )
+                    var workingBook = book.copy()
+                    if (workingBook.tocUrl.isBlank()) {
+                        workingBook = WebBook.getBookInfoAwait(source, workingBook)
+                    }
+                    if (workingBook.tocUrl.isBlank()) {
+                        return@withContext Result.failure(
+                            IOException("书籍目录地址为空，无法加载目录"),
+                        )
+                    }
+                    val toc = WebBook.getChapterListAwait(source, workingBook).getOrThrow()
+                    if (toc.isEmpty()) {
+                        return@withContext Result.failure(IOException("未获取到有效目录"))
+                    }
+                    workingBook.totalChapterNum = toc.size
+                    workingBook.latestChapterTitle =
+                        toc.lastOrNull()?.title ?: workingBook.latestChapterTitle
+                    appDb.bookChapterDao.delByBook(workingBook.bookUrl)
+                    appDb.bookChapterDao.insert(*toc.toTypedArray())
+                    appDb.bookDao.update(workingBook)
+                    Result.success(toc)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
+            }
+        }
+
     suspend fun syncReadyPacksForBook(
         bookUrl: String,
         store: BreezeChapterPackStore = BreezeChapterPackStore.instance,
+    ): Result<SyncPacksResult> =
+        syncReadyPacksByHash(BreezeContentDigest.bookHash(bookUrl), store)
+
+    suspend fun syncReadyPacksByHash(
+        bookHash: String,
+        store: BreezeChapterPackStore = BreezeChapterPackStore.instance,
+        onProgress: (processed: Int, total: Int) -> Unit = { _, _ -> },
     ): Result<SyncPacksResult> = withContext(Dispatchers.IO) {
         try {
-            val bookHash = BreezeContentDigest.bookHash(bookUrl)
             val statuses = BreezeStudioClient.getBookChaptersStatus(bookHash).getOrThrow()
             val targets = selectChaptersForSync(statuses) { digest ->
                 store.getLocalPackVersion(bookHash, digest)
@@ -180,7 +291,7 @@ object BreezePackManager {
             var downloaded = 0
             var upToDate = 0
             var failed = 0
-            for (target in targets) {
+            for ((index, target) in targets.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 val knownVersion = store.getLocalPackVersion(bookHash, target.contentDigest)
                 val result = BreezeStudioClient.downloadChapterPack(
@@ -194,6 +305,7 @@ object BreezePackManager {
                 } else {
                     failed++
                 }
+                onProgress(index + 1, targets.size)
             }
             currentCoroutineContext().ensureActive()
             Result.success(
@@ -208,6 +320,46 @@ object BreezePackManager {
         } catch (e: Throwable) {
             Result.failure(e)
         }
+    }
+
+    suspend fun syncAllReadyBooks(
+        books: List<StudioBookSummary>,
+        store: BreezeChapterPackStore = BreezeChapterPackStore.instance,
+        onProgress: (bookIndex: Int, totalBooks: Int, bookTitle: String) -> Unit = { _, _, _ -> },
+    ): SyncAllBooksResult = withContext(Dispatchers.IO) {
+        val readyBooks = books.filter { it.ready > 0 && it.bookHash.isNotBlank() }
+        var syncedBooks = 0
+        var downloadedChapters = 0
+        var upToDateChapters = 0
+        var failedBooks = 0
+        var failedChapters = 0
+        for ((index, book) in readyBooks.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val displayTitle = book.bookTitle.ifBlank { book.bookHash }
+            onProgress(index + 1, readyBooks.size, displayTitle)
+            val summary = syncReadyPacksByHash(book.bookHash, store).getOrNull()
+            if (summary == null) {
+                failedBooks++
+                continue
+            }
+            downloadedChapters += summary.downloadedCount
+            upToDateChapters += summary.upToDateCount
+            failedChapters += summary.failedCount
+            if (summary.failedCount == 0 ||
+                summary.downloadedCount + summary.upToDateCount > 0
+            ) {
+                syncedBooks++
+            } else {
+                failedBooks++
+            }
+        }
+        SyncAllBooksResult(
+            syncedBooks = syncedBooks,
+            downloadedChapters = downloadedChapters,
+            upToDateChapters = upToDateChapters,
+            failedBooks = failedBooks,
+            failedChapters = failedChapters,
+        )
     }
 
     fun launchWifiSilentPrefetch(

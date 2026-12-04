@@ -59,6 +59,7 @@ object BreezeTtsConfig {
     private const val KEY_STUDIO_TOKEN = "breeze_tts_studio_token"
     private const val KEY_SPEED_MULTIPLIER = "breeze_tts_speed_multiplier"
     private const val KEY_WIFI_AUTO_PREFETCH = "breeze_tts_wifi_auto_prefetch"
+    private const val KEY_STUDIO_SELECTED_BOOK_URL = "breeze_tts_studio_selected_book_url"
 
     private val prefs by lazy { appCtx.defaultSharedPreferences }
     private val _configVersion = MutableStateFlow(0)
@@ -94,6 +95,12 @@ object BreezeTtsConfig {
         set(value) {
             prefs.edit().putBoolean(KEY_WIFI_AUTO_PREFETCH, value).apply()
             bump()
+        }
+
+    var lastSelectedBookUrl: String
+        get() = prefs.getString(KEY_STUDIO_SELECTED_BOOK_URL, "")?.trim().orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_STUDIO_SELECTED_BOOK_URL, value.trim()).apply()
         }
 
     fun hasStudioUrl(): Boolean = studioBaseUrl.isNotBlank()

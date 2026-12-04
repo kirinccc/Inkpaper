@@ -56,6 +56,20 @@ data class StudioHealthStatus(
     val rawBody: String = "",
 )
 
+/** One book entry returned by the Studio `/api/studio/books` endpoint. */
+data class StudioBookSummary(
+    val bookHash: String = "",
+    val bookUrl: String = "",
+    val bookTitle: String = "",
+    val total: Int = 0,
+    val ready: Int = 0,
+    val pending: Int = 0,
+    val failed: Int = 0,
+    val warnCount: Int = 0,
+    val updatedAt: Double = 0.0,
+    val diskBytes: Long = 0L,
+)
+
 /** Studio returned a non-2xx response; [code] is the HTTP status (401 = bad token). */
 class StudioHttpException(val code: Int, message: String) : IOException(message)
 
@@ -118,6 +132,45 @@ internal fun parseHealthResponse(body: String): StudioHealthStatus {
         lanIps = lanIps,
         rawBody = body,
     )
+}
+
+/**
+ * Parse a `/api/studio/books` body. Accepts a top-level array or an object wrapping the
+ * array under `books`, `items` or `data`. Pure JVM so it can be unit-tested without Android.
+ */
+internal fun parseStudioBooksResponse(body: String): List<StudioBookSummary> {
+    val root = runCatching { JsonParser.parseString(body) }.getOrNull() ?: return emptyList()
+    val array = when {
+        root.isJsonArray -> root.asJsonArray
+        root.isJsonObject -> {
+            val obj = root.asJsonObject
+            when {
+                obj.get("books")?.isJsonArray == true -> obj.getAsJsonArray("books")
+                obj.get("items")?.isJsonArray == true -> obj.getAsJsonArray("items")
+                obj.get("data")?.isJsonArray == true -> obj.getAsJsonArray("data")
+                else -> return emptyList()
+            }
+        }
+        else -> return emptyList()
+    }
+    return array.mapNotNull { element ->
+        if (element == null || !element.isJsonObject) return@mapNotNull null
+        val obj = element.asJsonObject
+        val bookHash = jsonString(obj, "bookHash", "book_hash")
+        if (bookHash.isBlank()) return@mapNotNull null
+        StudioBookSummary(
+            bookHash = bookHash,
+            bookUrl = jsonString(obj, "bookUrl", "book_url"),
+            bookTitle = jsonString(obj, "bookTitle", "book_title"),
+            total = jsonInt(obj, "total") ?: 0,
+            ready = jsonInt(obj, "ready") ?: 0,
+            pending = jsonInt(obj, "pending") ?: 0,
+            failed = jsonInt(obj, "failed") ?: 0,
+            warnCount = jsonInt(obj, "warnCount", "warn_count") ?: 0,
+            updatedAt = jsonDouble(obj, "updatedAt", "updated_at") ?: 0.0,
+            diskBytes = jsonLong(obj, "diskBytes", "disk_bytes") ?: 0L,
+        )
+    }
 }
 
 /** Build the `POST /api/studio/jobs` payload: no cast, drama mode or style preset. */
@@ -279,6 +332,36 @@ object BreezeStudioClient {
         }
     }
 
+    suspend fun listBooks(
+        studioBaseUrl: String = BreezeTtsConfig.studioBaseUrl,
+        token: String = BreezeTtsConfig.studioToken,
+        fastProbe: Boolean = false,
+    ): Result<List<StudioBookSummary>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val root = studioRootUrl(studioBaseUrl)
+            if (root.isBlank()) throw IOException("Studio 地址为空")
+            val request = applyStudioToken(
+                Request.Builder()
+                    .url("$root/api/studio/books")
+                    .get(),
+                token,
+            ).build()
+            val client = if (fastProbe) probeClient else transferClient
+            client.newCall(request).execute().use { response ->
+                if (response.code == 401) {
+                    throw StudioHttpException(401, "Studio Token 无效，请核对访问令牌")
+                }
+                if (!response.isSuccessful) {
+                    throw StudioHttpException(
+                        response.code,
+                        "Studio 书籍列表获取失败 (${response.code})",
+                    )
+                }
+                parseStudioBooksResponse(response.body.string())
+            }
+        }
+    }
+
     suspend fun downloadChapterPack(
         bookHash: String,
         contentDigest: String,
@@ -394,6 +477,24 @@ private fun jsonInt(obj: JsonObject, vararg keys: String): Int? {
         val element = obj.get(key) ?: continue
         if (element.isJsonNull || !element.isJsonPrimitive) continue
         return runCatching { element.asInt }.getOrNull()
+    }
+    return null
+}
+
+private fun jsonLong(obj: JsonObject, vararg keys: String): Long? {
+    for (key in keys) {
+        val element = obj.get(key) ?: continue
+        if (element.isJsonNull || !element.isJsonPrimitive) continue
+        return runCatching { element.asLong }.getOrNull()
+    }
+    return null
+}
+
+private fun jsonDouble(obj: JsonObject, vararg keys: String): Double? {
+    for (key in keys) {
+        val element = obj.get(key) ?: continue
+        if (element.isJsonNull || !element.isJsonPrimitive) continue
+        return runCatching { element.asDouble }.getOrNull()
     }
     return null
 }

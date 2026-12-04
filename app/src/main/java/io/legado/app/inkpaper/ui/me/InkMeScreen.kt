@@ -24,7 +24,6 @@ import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.FileOpen
-import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Source
 import androidx.compose.material.icons.outlined.Tune
@@ -54,8 +53,6 @@ import io.legado.app.inkpaper.design.InkTheme
 import io.legado.app.inkpaper.design.InkThemeController
 import io.legado.app.inkpaper.design.InkThemePreset
 import io.legado.app.inkpaper.design.toColors
-import io.legado.app.inkpaper.tts.BreezeTtsConfig
-import io.legado.app.inkpaper.ui.reader.InkBreezeConfigSheet
 import io.legado.app.inkpaper.ui.settings.InkLocalImportSheet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -74,7 +71,6 @@ fun InkMeScreen(
 ) {
     val colors = InkTheme.colors
     val uiPrefs by InkThemeController.prefs.collectAsStateWithLifecycle()
-    val configVersion by BreezeTtsConfig.configVersion.collectAsStateWithLifecycle()
 
     val shelfBooks by appDb.bookDao.flowAll().collectAsStateWithLifecycle(initialValue = emptyList())
     val enabledSources by appDb.bookSourceDao.flowEnabled().collectAsStateWithLifecycle(initialValue = emptyList())
@@ -87,7 +83,6 @@ fun InkMeScreen(
     }
 
     var showLocalImportSheet by remember { mutableStateOf(false) }
-    var showBreezeConfigSheet by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -211,25 +206,8 @@ fun InkMeScreen(
                         trailing = {
                             Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null, tint = colors.inkSecondary)
                         },
-                        onClick = onOpenReadHabits,
-                    )
-                    InkListRow(
-                        title = "PC 有声书工作台",
-                        subtitle = remember(configVersion) {
-                            if (BreezeTtsConfig.hasStudioUrl()) {
-                                "已配置局域网同步 · 离线包播报"
-                            } else {
-                                "配置 PC Studio 局域网同步地址"
-                            }
-                        },
-                        leading = {
-                            Icon(Icons.Outlined.GraphicEq, contentDescription = null, tint = colors.inkSecondary, modifier = Modifier.size(20.dp))
-                        },
-                        trailing = {
-                            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null, tint = colors.inkSecondary)
-                        },
                         showDivider = false,
-                        onClick = { showBreezeConfigSheet = true },
+                        onClick = onOpenReadHabits,
                     )
                 }
             }
@@ -321,9 +299,6 @@ fun InkMeScreen(
 
     if (showLocalImportSheet) {
         InkLocalImportSheet(onDismiss = { showLocalImportSheet = false })
-    }
-    if (showBreezeConfigSheet) {
-        InkBreezeConfigSheet(onDismiss = { showBreezeConfigSheet = false })
     }
 }
 

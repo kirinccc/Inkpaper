@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Explore
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -55,10 +56,12 @@ import io.legado.app.inkpaper.ui.settings.InkBackupScreen
 import io.legado.app.inkpaper.ui.settings.InkReadHabitsScreen
 import io.legado.app.inkpaper.ui.settings.InkReplaceRulesScreen
 import io.legado.app.inkpaper.ui.sources.InkBookSourcesScreen
+import io.legado.app.inkpaper.ui.studio.InkAudioStudioScreen
 
 private object InkRoute {
     const val BOOKSHELF = "bookshelf"
     const val DISCOVER = "discover"
+    const val AUDIO_STUDIO = "audio_studio"
     const val ME = "me"
     const val SEARCH = "search?q={q}"
     const val BOOK_DETAIL = "book_detail/{bookKey}"
@@ -86,6 +89,7 @@ private data class InkTabItem(
 private val mainTabs = listOf(
     InkTabItem(InkRoute.BOOKSHELF, "书架", Icons.AutoMirrored.Outlined.MenuBook),
     InkTabItem(InkRoute.DISCOVER, "发现", Icons.Outlined.Explore),
+    InkTabItem(InkRoute.AUDIO_STUDIO, "有声书", Icons.Outlined.GraphicEq),
     InkTabItem(InkRoute.ME, "我的", Icons.Outlined.PersonOutline),
 )
 
@@ -102,6 +106,7 @@ fun InkAppRoot(
     val showBottomBar = currentRoute in setOf(
         InkRoute.BOOKSHELF,
         InkRoute.DISCOVER,
+        InkRoute.AUDIO_STUDIO,
         InkRoute.ME,
     )
 
@@ -162,6 +167,9 @@ fun InkAppRoot(
                     },
                     onOpenBookSources = { navController.navigate(InkRoute.BOOK_SOURCES) },
                 )
+            }
+            composable(InkRoute.AUDIO_STUDIO) {
+                InkAudioStudioScreen()
             }
             composable(InkRoute.ME) {
                 InkMeScreen(
