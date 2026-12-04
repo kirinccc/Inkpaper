@@ -53,6 +53,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -91,6 +93,7 @@ fun InkSearchScreen(
     val availableGroups by viewModel.availableGroups.collectAsStateWithLifecycle()
     val disabledBackupCount by viewModel.disabledBackupCount.collectAsStateWithLifecycle()
     val keyboard = LocalSoftwareKeyboardController.current
+    val focusRequester = remember { FocusRequester() }
 
     var showAddUrlSheet by remember { mutableStateOf(false) }
     var urlSheetInitialInput by remember { mutableStateOf("") }
@@ -117,8 +120,13 @@ fun InkSearchScreen(
     }
 
     LaunchedEffect(initialQuery) {
-        if (initialQuery.isNotBlank() && !state.hasSubmitted) {
-            viewModel.submitSearch(initialQuery)
+        if (initialQuery.isNotBlank()) {
+            if (!state.hasSubmitted) {
+                viewModel.submitSearch(initialQuery)
+            }
+        } else {
+            focusRequester.requestFocus()
+            keyboard?.show()
         }
     }
 
@@ -195,7 +203,7 @@ fun InkSearchScreen(
                                 viewModel.submitSearch()
                             },
                         ),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
                     )
                 }
                 if (state.query.isNotEmpty()) {

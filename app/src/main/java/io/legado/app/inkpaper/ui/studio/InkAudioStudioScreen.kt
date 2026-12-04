@@ -1,23 +1,46 @@
 package io.legado.app.inkpaper.ui.studio
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -27,6 +50,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -36,11 +62,10 @@ import io.legado.app.data.appDb
 import io.legado.app.data.entities.Book
 import io.legado.app.help.book.isNotShelf
 import io.legado.app.inkpaper.design.InkBookCover
-import io.legado.app.inkpaper.design.InkCardGroup
 import io.legado.app.inkpaper.design.InkEmptyState
-import io.legado.app.inkpaper.design.InkListRow
 import io.legado.app.inkpaper.design.InkPageHeader
 import io.legado.app.inkpaper.design.InkTheme
+import io.legado.app.inkpaper.design.InkThemeFamily
 import io.legado.app.inkpaper.tts.BreezeChapterPackStore
 import io.legado.app.inkpaper.tts.BreezeContentDigest
 import io.legado.app.inkpaper.tts.BreezeStudioClient
@@ -54,10 +79,12 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
     val colors = InkTheme.colors
     val scope = rememberCoroutineScope()
+    val hapticFeedback = LocalHapticFeedback.current
 
     val taskState by BreezeStudioTaskCoordinator.state.collectAsStateWithLifecycle()
     val configVersion by BreezeTtsConfig.configVersion.collectAsStateWithLifecycle()
@@ -88,6 +115,7 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
     var pcBooksError by remember { mutableStateOf<String?>(null) }
     var pcBooksLoading by remember { mutableStateOf(false) }
     var localChapterCount by remember { mutableStateOf(0) }
+    var localCacheBytes by remember { mutableStateOf(0L) }
     var pcReadyCount by remember { mutableStateOf<Int?>(null) }
     var pcProbed by remember { mutableStateOf(false) }
     var cachedBooks by remember { mutableStateOf<List<StudioCachedBookRow>>(emptyList()) }
@@ -96,6 +124,8 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
     var showClearAllConfirm by remember { mutableStateOf(false) }
     var showBookPicker by remember { mutableStateOf(false) }
     var showChapterPicker by remember { mutableStateOf(false) }
+    var showConnectionSheet by remember { mutableStateOf(false) }
+    var showPushOptions by remember { mutableStateOf(false) }
 
     LaunchedEffect(refreshTick, configVersion, taskState.completedVersion) {
         val loaded = withContext(Dispatchers.IO) { loadStudioCachedBooks() }
@@ -146,14 +176,17 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
         val book = selectedBook
         if (book == null) {
             localChapterCount = 0
+            localCacheBytes = 0L
             pcProbed = false
             pcReadyCount = null
             return@LaunchedEffect
         }
         val bookHash = BreezeContentDigest.bookHash(book.bookUrl)
-        localChapterCount = withContext(Dispatchers.IO) {
-            BreezeChapterPackStore.instance.bookStats(bookHash).chapterCount
+        val stats = withContext(Dispatchers.IO) {
+            BreezeChapterPackStore.instance.bookStats(bookHash)
         }
+        localChapterCount = stats.chapterCount
+        localCacheBytes = stats.totalBytes
         pcProbed = false
         pcReadyCount = null
         if (BreezeTtsConfig.hasStudioUrl()) {
@@ -169,7 +202,34 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
             .background(colors.bg),
     ) {
         InkPageHeader(title = "有声书") {
-            IconButton(onClick = { refreshTick++ }) {
+            Row(
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(if (isPcConnected) colors.accentSoft else colors.chip)
+                    .clickable {
+                        hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        showConnectionSheet = true
+                    }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(if (isPcConnected) colors.accent else colors.inkTertiary),
+                )
+                Text(
+                    text = if (isPcConnected) "PC 已连线" else "PC 未连接",
+                    color = if (isPcConnected) colors.accent else colors.inkSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = if (isPcConnected) FontWeight.SemiBold else FontWeight.Medium,
+                )
+            }
+            Spacer(modifier = Modifier.width(4.dp))
+            IconButton(onClick = { refreshTick++ }, modifier = Modifier.size(48.dp)) {
                 Icon(
                     imageVector = Icons.Outlined.Refresh,
                     contentDescription = "刷新",
@@ -180,7 +240,12 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
         }
 
         LazyColumn(
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp),
+            contentPadding = PaddingValues(
+                start = 20.dp,
+                end = 20.dp,
+                bottom = 100.dp + WindowInsets.navigationBars.asPaddingValues()
+                    .calculateBottomPadding(),
+            ),
             verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
@@ -195,19 +260,35 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
             }
 
             item {
-                InkCardGroup {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = colors.surface,
+                    shadowElevation = colors.cardElevation,
+                    border = if (colors.family == InkThemeFamily.GALLERY) null else
+                        BorderStroke(0.5.dp, colors.line.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        Text(
-                            text = "书籍合成推送",
-                            color = colors.ink,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                text = "书籍合成推送",
+                                color = colors.ink,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { showConnectionSheet = true }) {
+                                Text("配置连接", color = colors.inkSecondary, fontSize = 12.sp)
+                            }
+                        }
                         val activeBook = selectedBook
                         if (activeBook == null) {
                             InkEmptyState(
@@ -219,9 +300,7 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
                                 BreezeContentDigest.bookHash(activeBook.bookUrl)
                             }
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { showBookPicker = true },
+                                modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
@@ -229,18 +308,19 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
                                     coverUrl = activeBook.getDisplayCover(),
                                     title = activeBook.name,
                                     author = activeBook.author,
-                                    modifier = Modifier.size(width = 44.dp, height = 60.dp),
+                                    modifier = Modifier.size(width = 56.dp, height = 76.dp),
+                                    cornerRadius = 6.dp,
                                 )
                                 Column(
                                     modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
                                 ) {
                                     Text(
                                         text = activeBook.name,
                                         color = colors.ink,
-                                        fontSize = 14.sp,
+                                        fontSize = 15.5.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
@@ -252,52 +332,92 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    val pcText = if (!pcProbed) {
-                                        ""
-                                    } else if (pcReadyCount != null) {
-                                        " · PC 已合成 $pcReadyCount 章"
+                                    val readyText = if (pcProbed && pcReadyCount != null) {
+                                        " · PC 就绪 $pcReadyCount 章"
                                     } else {
-                                        " · PC 未连接"
+                                        ""
                                     }
                                     Text(
-                                        text = "本地已缓存 $localChapterCount 章$pcText",
+                                        text = "本机已缓存 $localChapterCount 章 · " +
+                                            formatStudioPackSize(localCacheBytes) + readyText,
                                         color = colors.inkSecondary,
                                         fontSize = 11.5.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                TextButton(onClick = { showBookPicker = true }) {
-                                    Text("切换书籍", color = colors.ink, fontSize = 12.sp)
+                                TextButton(
+                                    onClick = { showBookPicker = true },
+                                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                                ) {
+                                    Text("切换书籍", color = colors.accent, fontSize = 12.sp)
                                 }
                             }
-                            InkStudioBookPushActionGrid(
-                                currentChapterIndex = activeBook.durChapterIndex,
-                                taskRunning = taskState.isRunning,
-                                onPushUpcoming = { count ->
-                                    BreezeStudioTaskCoordinator.startPushUpcoming(
-                                        book = activeBook,
-                                        startChapterIndex = activeBook.durChapterIndex,
-                                        count = count,
-                                    )
-                                },
-                                onOpenCustomChapterPicker = { showChapterPicker = true },
-                                onSyncBook = {
-                                    BreezeStudioTaskCoordinator.startSyncBook(bookHash, activeBook.name)
-                                },
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Button(
+                                    onClick = { showPushOptions = true },
+                                    enabled = !taskState.isRunning,
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (colors.useTonalPrimary) {
+                                            colors.accentSoft
+                                        } else {
+                                            colors.accent
+                                        },
+                                        contentColor = if (colors.useTonalPrimary) {
+                                            colors.accent
+                                        } else {
+                                            colors.inkOnSolid
+                                        },
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp),
+                                ) {
+                                    Text("推送章节", fontSize = 13.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        BreezeStudioTaskCoordinator.startSyncBook(
+                                            bookHash,
+                                            activeBook.name,
+                                        )
+                                    },
+                                    enabled = !taskState.isRunning,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, colors.line),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        contentColor = colors.ink,
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp),
+                                ) {
+                                    Text("拉取离线包", fontSize = 13.sp)
+                                }
+                            }
                         }
                     }
                 }
             }
 
             item {
-                InkCardGroup {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = colors.surface,
+                    shadowElevation = colors.cardElevation,
+                    border = if (colors.family == InkThemeFamily.GALLERY) null else
+                        BorderStroke(0.5.dp, colors.line.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -307,7 +427,9 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Medium,
                                 )
-                                if (BreezeTtsConfig.hasStudioUrl() && !pcBooksLoading && pcBooks.isNotEmpty()) {
+                                if (BreezeTtsConfig.hasStudioUrl() && !pcBooksLoading &&
+                                    pcBooks.isNotEmpty()
+                                ) {
                                     Text(
                                         text = "共 ${pcBooks.size} 本 · " +
                                             "可同步 ${pcBooks.sumOf { it.ready }} 章",
@@ -316,17 +438,22 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
                                     )
                                 }
                             }
+                            TextButton(onClick = { showConnectionSheet = true }) {
+                                Text("配置连接", color = colors.inkSecondary, fontSize = 12.sp)
+                            }
                             TextButton(
-                                onClick = { BreezeStudioTaskCoordinator.startSyncAllReadyBooks(pcBooks) },
+                                onClick = {
+                                    BreezeStudioTaskCoordinator.startSyncAllReadyBooks(pcBooks)
+                                },
                                 enabled = pcBooks.any { it.ready > 0 } && !taskState.isRunning,
                             ) {
-                                Text("一键同步全部", color = colors.ink, fontSize = 12.sp)
+                                Text("一键同步全部", color = colors.accent, fontSize = 12.sp)
                             }
                         }
                         when {
                             !BreezeTtsConfig.hasStudioUrl() -> {
                                 Text(
-                                    text = "请先在下方配置 PC Studio 地址",
+                                    text = "请先点击右上角状态胶囊配置 PC Studio 地址",
                                     color = colors.inkSecondary,
                                     fontSize = 12.sp,
                                 )
@@ -349,7 +476,7 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 TextButton(onClick = { refreshTick++ }) {
-                                    Text("重试", color = colors.ink, fontSize = 12.sp)
+                                    Text("重试", color = colors.accent, fontSize = 12.sp)
                                 }
                             }
 
@@ -361,7 +488,7 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
                             }
 
                             else -> {
-                                pcBooks.forEachIndexed { index, book ->
+                                pcBooks.forEach { book ->
                                     val displayTitle = book.bookTitle.ifBlank {
                                         shelfTitleByHash[book.bookHash] ?: book.bookHash.take(8)
                                     }
@@ -373,32 +500,85 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
                                             append(" · ${formatStudioPackSize(book.diskBytes)}")
                                         }
                                     }
-                                    InkListRow(
-                                        title = displayTitle,
-                                        subtitle = subtitle,
-                                        showDivider = index < pcBooks.lastIndex,
-                                        trailing = {
-                                            if (book.ready > 0) {
-                                                TextButton(
-                                                    enabled = !taskState.isRunning,
-                                                    onClick = {
-                                                        BreezeStudioTaskCoordinator.startSyncBook(
-                                                            bookHash = book.bookHash,
-                                                            bookTitle = displayTitle,
-                                                        )
-                                                    },
-                                                ) {
-                                                    Text("同步", color = colors.ink, fontSize = 12.sp)
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = colors.surfaceSubtle,
+                                        border = BorderStroke(0.5.dp, colors.line),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = displayTitle,
+                                                        color = colors.ink,
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Text(
+                                                        text = subtitle,
+                                                        color = colors.inkSecondary,
+                                                        fontSize = 11.5.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
                                                 }
-                                            } else if (book.pending > 0) {
-                                                Text(
-                                                    text = "合成中",
-                                                    color = colors.inkSecondary,
-                                                    fontSize = 12.sp,
-                                                )
+                                                if (book.ready > 0) {
+                                                    Button(
+                                                        onClick = {
+                                                            BreezeStudioTaskCoordinator.startSyncBook(
+                                                                bookHash = book.bookHash,
+                                                                bookTitle = displayTitle,
+                                                            )
+                                                        },
+                                                        enabled = !taskState.isRunning,
+                                                        shape = RoundedCornerShape(50),
+                                                        colors = ButtonDefaults.buttonColors(
+                                                            containerColor = colors.accentSoft,
+                                                            contentColor = colors.accent,
+                                                        ),
+                                                        contentPadding = PaddingValues(
+                                                            horizontal = 14.dp,
+                                                            vertical = 4.dp,
+                                                        ),
+                                                    ) {
+                                                        Text("同步", fontSize = 12.sp)
+                                                    }
+                                                } else if (book.pending > 0) {
+                                                    Text(
+                                                        text = "合成中",
+                                                        color = colors.inkSecondary,
+                                                        fontSize = 12.sp,
+                                                    )
+                                                } else if (book.failed > 0) {
+                                                    Text(
+                                                        text = "失败",
+                                                        color = colors.inkSecondary,
+                                                        fontSize = 12.sp,
+                                                    )
+                                                }
                                             }
-                                        },
-                                    )
+                                            LinearProgressIndicator(
+                                                progress = {
+                                                    (book.ready.toFloat() /
+                                                        book.total.coerceAtLeast(1))
+                                                        .coerceIn(0f, 1f)
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(3.dp),
+                                                color = colors.accent,
+                                                trackColor = colors.line,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -407,6 +587,51 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
             }
 
             item {
+                InkStudioWifiPrefetchCard()
+            }
+
+            item {
+                InkStudioLocalCacheCard(
+                    cachedBooks = cachedBooks,
+                    cacheTotalBytes = cacheTotalBytes,
+                    cacheMessage = cacheMessage,
+                    onDeleteBookCache = { row ->
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                BreezeChapterPackStore.instance.deleteBookPacks(row.bookHash)
+                            }
+                            cacheMessage = "已清理《${row.title}》的本地缓存"
+                            refreshTick++
+                        }
+                    },
+                    onRequestClearAll = { showClearAllConfirm = true },
+                )
+            }
+        }
+    }
+
+    if (showConnectionSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showConnectionSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = colors.surface,
+            contentColor = colors.ink,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "连接电脑端",
+                    color = colors.ink,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
                 InkStudioConnectionCard(
                     studioUrl = studioUrl,
                     studioToken = studioToken,
@@ -421,7 +646,7 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
                     isTestingHealth = isTestingHealth,
                     healthText = healthText,
                     isConnected = isPcConnected,
-                    collapsible = true,
+                    collapsible = false,
                     onTestConnection = {
                         if (!isTestingHealth) {
                             BreezeTtsConfig.studioBaseUrl = studioUrl
@@ -448,27 +673,67 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
                     },
                 )
             }
+        }
+    }
 
-            item {
-                InkStudioWifiPrefetchCard()
-            }
-
-            item {
-                InkStudioLocalCacheCard(
-                    cachedBooks = cachedBooks,
-                    cacheTotalBytes = cacheTotalBytes,
-                    cacheMessage = cacheMessage,
-                    onDeleteBookCache = { row ->
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                BreezeChapterPackStore.instance.deleteBookPacks(row.bookHash)
-                            }
-                            cacheMessage = "已清理《${row.title}》的本地缓存"
-                            refreshTick++
-                        }
-                    },
-                    onRequestClearAll = { showClearAllConfirm = true },
+    if (showPushOptions && selectedBook != null) {
+        val activeBook = selectedBook
+        ModalBottomSheet(
+            onDismissRequest = { showPushOptions = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = colors.surface,
+            contentColor = colors.ink,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "推送章节 · 《${activeBook.name}》",
+                    color = colors.ink,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                Text(
+                    text = "选择推送到电脑端合成的章节范围",
+                    color = colors.inkSecondary,
+                    fontSize = 12.sp,
+                )
+                StudioPushOptionButton("推送当前章", enabled = !taskState.isRunning) {
+                    showPushOptions = false
+                    BreezeStudioTaskCoordinator.startPushUpcoming(
+                        book = activeBook,
+                        startChapterIndex = activeBook.durChapterIndex,
+                        count = 1,
+                    )
+                }
+                StudioPushOptionButton("推送后续 10 章", enabled = !taskState.isRunning) {
+                    showPushOptions = false
+                    BreezeStudioTaskCoordinator.startPushUpcoming(
+                        book = activeBook,
+                        startChapterIndex = activeBook.durChapterIndex,
+                        count = 10,
+                    )
+                }
+                StudioPushOptionButton("推送后续 30 章", enabled = !taskState.isRunning) {
+                    showPushOptions = false
+                    BreezeStudioTaskCoordinator.startPushUpcoming(
+                        book = activeBook,
+                        startChapterIndex = activeBook.durChapterIndex,
+                        count = 30,
+                    )
+                }
+                StudioPushOptionButton("自定义选章…", enabled = !taskState.isRunning) {
+                    showPushOptions = false
+                    showChapterPicker = true
+                }
             }
         }
     }
@@ -496,6 +761,9 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
     if (showClearAllConfirm) {
         AlertDialog(
             onDismissRequest = { showClearAllConfirm = false },
+            containerColor = colors.surface,
+            titleContentColor = colors.ink,
+            textContentColor = colors.inkSecondary,
             title = { Text("清空全部离线缓存") },
             text = { Text("将删除全部已下载的章节包与旧版本缓存文件，此操作不可恢复。") },
             confirmButton = {
@@ -516,6 +784,30 @@ fun InkAudioStudioScreen(modifier: Modifier = Modifier) {
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun StudioPushOptionButton(
+    text: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = InkTheme.colors
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, colors.line),
+        colors = ButtonDefaults.outlinedButtonColors(
+            contentColor = colors.ink,
+            disabledContentColor = colors.inkTertiary,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp),
+    ) {
+        Text(text = text, fontSize = 13.5.sp)
     }
 }
 

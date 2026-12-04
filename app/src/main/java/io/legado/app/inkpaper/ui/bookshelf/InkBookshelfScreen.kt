@@ -1,8 +1,16 @@
 package io.legado.app.inkpaper.ui.bookshelf
 
-import android.content.Intent
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,10 +18,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,6 +56,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -56,23 +69,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.legado.app.data.entities.Book
+import io.legado.app.data.entities.BookGroup
+import io.legado.app.inkpaper.design.BookshelfLayoutMode
 import io.legado.app.inkpaper.design.InkBookCover
 import io.legado.app.inkpaper.design.InkCardGroup
 import io.legado.app.inkpaper.design.InkEmptyState
-import io.legado.app.inkpaper.design.InkFilterChip
 import io.legado.app.inkpaper.design.InkListRow
 import io.legado.app.inkpaper.design.InkPageHeader
 import io.legado.app.inkpaper.design.InkSwitch
 import io.legado.app.inkpaper.design.InkTheme
 import io.legado.app.inkpaper.design.InkThemeController
+import io.legado.app.inkpaper.design.InkThemeFamily
 import io.legado.app.inkpaper.ui.search.InkAddBookUrlSheet
 import io.legado.app.inkpaper.ui.search.InkBookUrlResolveResult
 import io.legado.app.inkpaper.ui.search.InkBookUrlResolver
@@ -82,6 +100,26 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
+
+private data class ShelfFilterEntry(
+    val label: String,
+    val filter: ShelfFilter,
+) {
+    fun isSelected(selected: ShelfFilter): Boolean = when (filter) {
+        is ShelfFilter.Group -> (selected as? ShelfFilter.Group)?.group?.groupId == filter.group.groupId
+        else -> filter == selected
+    }
+}
+
+private fun shelfFilterEntries(groups: List<BookGroup>): List<ShelfFilterEntry> = buildList {
+    add(ShelfFilterEntry("全部", ShelfFilter.All))
+    add(ShelfFilterEntry("在读", ShelfFilter.Reading))
+    add(ShelfFilterEntry("已读完", ShelfFilter.Finished))
+    add(ShelfFilterEntry("本地", ShelfFilter.Local))
+    groups.forEach { group ->
+        add(ShelfFilterEntry(group.groupName, ShelfFilter.Group(group)))
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -95,6 +133,7 @@ fun InkBookshelfScreen(
 ) {
     val colors = InkTheme.colors
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val uiPrefs by InkThemeController.prefs.collectAsStateWithLifecycle()
     val books by viewModel.filteredBooks.collectAsStateWithLifecycle()
     val allBooks by viewModel.allBooks.collectAsStateWithLifecycle()
@@ -113,6 +152,23 @@ fun InkBookshelfScreen(
     var actionBook by remember { mutableStateOf<Book?>(null) }
     var confirmRemoveBook by remember { mutableStateOf<Book?>(null) }
 
+    val filterEntries = remember(userGroups) { shelfFilterEntries(userGroups) }
+
+    val stageBook = continueBook
+    val showStageCard = uiPrefs.showContinueCard && stageBook != null &&
+        selectedFilter is ShelfFilter.All
+    val gridBooks = if (showStageCard && stageBook != null) {
+        books.filterNot { it.bookUrl == stageBook.bookUrl }
+    } else {
+        books
+    }
+
+    val onOpenBook: (Book) -> Unit = { context.startActivityForBook(it) }
+    val onLongPressBook: (Book) -> Unit = {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        actionBook = it
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -121,6 +177,32 @@ fun InkBookshelfScreen(
         InkPageHeader(
             title = "书架",
             actions = {
+                IconButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        InkThemeController.setBookshelfLayoutMode(
+                            if (uiPrefs.bookshelfLayoutMode == BookshelfLayoutMode.STUDY_STAGE) {
+                                BookshelfLayoutMode.FEED_LIST
+                            } else {
+                                BookshelfLayoutMode.STUDY_STAGE
+                            },
+                        )
+                    },
+                ) {
+                    Icon(
+                        imageVector = if (uiPrefs.bookshelfLayoutMode == BookshelfLayoutMode.STUDY_STAGE) {
+                            Icons.Outlined.ViewAgenda
+                        } else {
+                            Icons.Outlined.GridView
+                        },
+                        contentDescription = if (uiPrefs.bookshelfLayoutMode == BookshelfLayoutMode.STUDY_STAGE) {
+                            "切换为信息流视图"
+                        } else {
+                            "切换为书房视图"
+                        },
+                        tint = colors.ink,
+                    )
+                }
                 IconButton(onClick = onOpenSearch) {
                     Icon(
                         imageVector = Icons.Outlined.Search,
@@ -138,195 +220,59 @@ fun InkBookshelfScreen(
             },
         )
 
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 20.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.padding(top = 4.dp, bottom = 14.dp),
-        ) {
-            item {
-                InkFilterChip(
-                    text = "全部",
-                    selected = selectedFilter is ShelfFilter.All,
-                    onClick = { viewModel.selectFilter(ShelfFilter.All) },
-                )
-            }
-            item {
-                InkFilterChip(
-                    text = "在读",
-                    selected = selectedFilter is ShelfFilter.Reading,
-                    onClick = { viewModel.selectFilter(ShelfFilter.Reading) },
-                )
-            }
-            item {
-                InkFilterChip(
-                    text = "已读完",
-                    selected = selectedFilter is ShelfFilter.Finished,
-                    onClick = { viewModel.selectFilter(ShelfFilter.Finished) },
-                )
-            }
-            item {
-                InkFilterChip(
-                    text = "本地",
-                    selected = selectedFilter is ShelfFilter.Local,
-                    onClick = { viewModel.selectFilter(ShelfFilter.Local) },
-                )
-            }
-            items(userGroups, key = { it.groupId }) { group ->
-                InkFilterChip(
-                    text = group.groupName,
-                    selected = (selectedFilter as? ShelfFilter.Group)?.group?.groupId == group.groupId,
-                    onClick = { viewModel.selectFilter(ShelfFilter.Group(group)) },
-                )
-            }
-        }
-
-        if (books.isEmpty()) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (allBooks.isEmpty() && enabledSourceCount == 0) {
-                    ColdStartOnboardingCard(
-                        onImportLocal = { showLocalImportSheet = true },
-                        onOpenBookSources = onOpenBookSources,
-                        onOpenBackup = onOpenBackup,
-                    )
-                } else {
-                    InkEmptyState(
-                        title = if (allBooks.isEmpty()) "书架还是空的" else "该分组暂无书籍",
-                        subtitle = if (allBooks.isEmpty()) {
-                            "去搜索想读的小说，或导入本地 TXT / EPUB 书籍"
+        AnimatedContent(
+            targetState = uiPrefs.bookshelfLayoutMode,
+            transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
+            label = "bookshelfLayout",
+            modifier = Modifier.fillMaxSize(),
+        ) { mode ->
+            when {
+                allBooks.isEmpty() -> {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (enabledSourceCount == 0) {
+                            ColdStartOnboardingCard(
+                                onImportLocal = { showLocalImportSheet = true },
+                                onOpenBookSources = onOpenBookSources,
+                                onOpenBackup = onOpenBackup,
+                            )
                         } else {
-                            "切换其他分组看看，或把书籍加入当前分组"
-                        },
-                        actionLabel = if (allBooks.isEmpty()) "搜索找书" else "查看全部",
-                        onAction = {
-                            if (allBooks.isEmpty()) {
-                                onOpenSearch()
-                            } else {
-                                viewModel.selectFilter(ShelfFilter.All)
-                            }
-                        },
-                    )
-                }
-            }
-        } else if (uiPrefs.bookshelfGrid) {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                if (uiPrefs.showContinueCard && continueBook != null && selectedFilter is ShelfFilter.All) {
-                    val book = continueBook!!
-                    item(span = { GridItemSpan(3) }) {
-                        ContinueReadingCard(
-                            book = book,
-                            onClick = { context.startActivityForBook(book) },
-                        )
-                    }
-                }
-                items(books, key = { it.bookUrl }) { book ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .combinedClickable(
-                                onClick = { context.startActivityForBook(book) },
-                                onLongClick = { actionBook = book },
-                            ),
-                    ) {
-                        InkBookCover(
-                            coverUrl = book.getDisplayCover(),
-                            title = book.name,
-                            author = book.author,
-                            showDot = book.lastCheckCount > 0,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(0.73f),
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = book.name,
-                            color = colors.ink,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = formatProgressText(book),
-                            color = colors.inkSecondary,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        } else {
-            LazyColumn(
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                if (uiPrefs.showContinueCard && continueBook != null && selectedFilter is ShelfFilter.All) {
-                    val book = continueBook!!
-                    item {
-                        ContinueReadingCard(
-                            book = book,
-                            onClick = { context.startActivityForBook(book) },
-                            modifier = Modifier.padding(bottom = 14.dp),
-                        )
-                    }
-                }
-                items(books, key = { it.bookUrl }) { book ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .combinedClickable(
-                                onClick = { context.startActivityForBook(book) },
-                                onLongClick = { actionBook = book },
-                            )
-                            .padding(vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        InkBookCover(
-                            coverUrl = book.getDisplayCover(),
-                            title = book.name,
-                            author = book.author,
-                            showDot = book.lastCheckCount > 0,
-                            cornerRadius = 5.dp,
-                            modifier = Modifier.size(width = 48.dp, height = 66.dp),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = book.name,
-                                color = colors.ink,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Spacer(modifier = Modifier.height(3.dp))
-                            Text(
-                                text = book.durChapterTitle?.takeIf { it.isNotBlank() } ?: book.author,
-                                color = colors.inkSecondary,
-                                fontSize = 12.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Spacer(modifier = Modifier.height(3.dp))
-                            Text(
-                                text = formatProgressText(book),
-                                color = colors.inkTertiary,
-                                fontSize = 11.5.sp,
-                                maxLines = 1,
+                            InkEmptyState(
+                                title = "书架还是空的",
+                                subtitle = "去搜索想读的小说，或导入本地 TXT / EPUB 书籍",
+                                actionLabel = "搜索找书",
+                                onAction = onOpenSearch,
                             )
                         }
                     }
-                    HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+                }
+
+                mode == BookshelfLayoutMode.FEED_LIST -> {
+                    FeedShelfContent(
+                        books = books,
+                        continueBook = continueBook,
+                        selectedFilter = selectedFilter,
+                        filterEntries = filterEntries,
+                        onSelectFilter = viewModel::selectFilter,
+                        onOpenBook = onOpenBook,
+                        onLongPressBook = onLongPressBook,
+                    )
+                }
+
+                else -> {
+                    StudyStageShelf(
+                        books = books,
+                        gridBooks = gridBooks,
+                        showStageCard = showStageCard,
+                        continueBook = continueBook,
+                        selectedFilter = selectedFilter,
+                        filterEntries = filterEntries,
+                        onSelectFilter = viewModel::selectFilter,
+                        onOpenBook = onOpenBook,
+                        onLongPressBook = onLongPressBook,
+                    )
                 }
             }
         }
@@ -341,21 +287,7 @@ fun InkBookshelfScreen(
         ) {
             Column(modifier = Modifier.padding(bottom = 24.dp)) {
                 InkListRow(
-                    title = if (uiPrefs.bookshelfGrid) "切换为列表视图" else "切换为网格视图",
-                    leading = {
-                        Icon(
-                            imageVector = if (uiPrefs.bookshelfGrid) Icons.Outlined.ViewAgenda else Icons.Outlined.GridView,
-                            contentDescription = null,
-                            tint = colors.inkSecondary,
-                        )
-                    },
-                    onClick = {
-                        InkThemeController.setBookshelfGrid(!uiPrefs.bookshelfGrid)
-                        showMoreSheet = false
-                    },
-                )
-                InkListRow(
-                    title = "显示「继续阅读」卡片",
+                    title = "显示「案头在读」卡片",
                     trailing = {
                         InkSwitch(
                             checked = uiPrefs.showContinueCard,
@@ -576,81 +508,521 @@ fun InkBookshelfScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ContinueReadingCard(
-    book: Book,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
+private fun StudyStageShelf(
+    books: List<Book>,
+    gridBooks: List<Book>,
+    showStageCard: Boolean,
+    continueBook: Book?,
+    selectedFilter: ShelfFilter,
+    filterEntries: List<ShelfFilterEntry>,
+    onSelectFilter: (ShelfFilter) -> Unit,
+    onOpenBook: (Book) -> Unit,
+    onLongPressBook: (Book) -> Unit,
+) {
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(3),
+        contentPadding = PaddingValues(
+            start = 20.dp,
+            end = 20.dp,
+            bottom = 100.dp + WindowInsets.navigationBars.asPaddingValues()
+                .calculateBottomPadding(),
+        ),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        if (showStageCard && continueBook != null) {
+            item(span = { GridItemSpan(3) }) {
+                StudyStageCard(
+                    book = continueBook,
+                    onClick = { onOpenBook(continueBook) },
+                )
+            }
+        }
+        if (gridBooks.isNotEmpty() || selectedFilter !is ShelfFilter.All) {
+            item(span = { GridItemSpan(3) }) {
+                ShelfSectionHeader(
+                    count = gridBooks.size,
+                    selectedFilter = selectedFilter,
+                    filterEntries = filterEntries,
+                    onSelectFilter = onSelectFilter,
+                )
+            }
+        }
+        if (books.isEmpty()) {
+            item(span = { GridItemSpan(3) }) {
+                InkEmptyState(
+                    title = "该分组暂无书籍",
+                    subtitle = "切换其他分组看看，或把书籍加入当前分组",
+                    actionLabel = "查看全部",
+                    onAction = { onSelectFilter(ShelfFilter.All) },
+                )
+            }
+        } else {
+            items(gridBooks, key = { it.bookUrl }) { book ->
+                GridBookItem(
+                    book = book,
+                    onClick = { onOpenBook(book) },
+                    onLongClick = { onLongPressBook(book) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShelfSectionHeader(
+    count: Int,
+    selectedFilter: ShelfFilter,
+    filterEntries: List<ShelfFilterEntry>,
+    onSelectFilter: (ShelfFilter) -> Unit,
 ) {
     val colors = InkTheme.colors
-    InkCardGroup(modifier = modifier) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "书架藏书 ($count)",
+            color = colors.ink,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        LazyRow(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            items(filterEntries) { entry ->
+                val selected = entry.isSelected(selectedFilter)
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clickable { onSelectFilter(entry.filter) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = entry.label,
+                        color = if (selected) colors.accent else colors.inkSecondary,
+                        fontSize = 12.5.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StudyStageCard(
+    book: Book,
+    onClick: () -> Unit,
+) {
+    val colors = InkTheme.colors
+    val shape = RoundedCornerShape(22.dp)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = shape,
+        color = colors.surface,
+        shadowElevation = colors.cardElevation,
+        border = if (colors.family == InkThemeFamily.GALLERY) {
+            null
+        } else {
+            BorderStroke(0.5.dp, colors.line.copy(alpha = 0.7f))
+        },
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .combinedClickable(onClick = onClick)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .clip(shape)
+                .clickable(onClick = onClick)
+                .padding(16.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             InkBookCover(
                 coverUrl = book.getDisplayCover(),
                 title = book.name,
                 author = book.author,
-                cornerRadius = 4.dp,
-                modifier = Modifier.size(width = 36.dp, height = 48.dp),
+                cornerRadius = 8.dp,
+                modifier = Modifier.size(width = 86.dp, height = 120.dp),
             )
             Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = "上次读到",
-                        color = colors.inkSecondary,
-                        fontSize = 10.5.sp,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.chip)
-                            .padding(horizontal = 7.dp, vertical = 2.dp),
-                    )
-                    Text(
-                        text = formatProgressText(book),
-                        color = colors.inkSecondary,
-                        fontSize = 11.sp,
-                    )
-                }
-                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = stageProgressLabel(book),
+                    color = colors.accent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.accentSoft)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+                Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = book.name,
                     color = colors.ink,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 17.sp,
+                    fontFamily = InkTheme.serifFont,
+                    fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (!book.durChapterTitle.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = book.durChapterTitle?.takeIf { it.isNotBlank() } ?: book.author,
+                    color = colors.inkSecondary,
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                InkProgressBar(
+                    fraction = bookProgressFraction(book),
+                    height = 3.dp,
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                val buttonBg = if (colors.useTonalPrimary) colors.accentSoft else colors.accent
+                val buttonText = if (colors.useTonalPrimary) colors.accent else colors.inkOnSolid
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 40.dp)
+                        .clip(CircleShape)
+                        .background(buttonBg)
+                        .clickable(onClick = onClick)
+                        .padding(horizontal = 14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Text(
-                        text = book.durChapterTitle.orEmpty(),
-                        color = colors.inkSecondary,
-                        fontSize = 12.sp,
+                        text = "继续阅读 →",
+                        color = buttonText,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-            Text(
-                text = "继续",
-                color = colors.inkOnSolid,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun GridBookItem(
+    book: Book,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val colors = InkTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            ),
+    ) {
+        InkBookCover(
+            coverUrl = book.getDisplayCover(),
+            title = book.name,
+            author = book.author,
+            showDot = book.lastCheckCount > 0,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(0.73f),
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = book.name,
+            color = colors.ink,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        InkProgressBar(
+            fraction = bookProgressFraction(book),
+            height = 2.5.dp,
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FeedShelfContent(
+    books: List<Book>,
+    continueBook: Book?,
+    selectedFilter: ShelfFilter,
+    filterEntries: List<ShelfFilterEntry>,
+    onSelectFilter: (ShelfFilter) -> Unit,
+    onOpenBook: (Book) -> Unit,
+    onLongPressBook: (Book) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        FeedShelfTabs(
+            selectedFilter = selectedFilter,
+            filterEntries = filterEntries,
+            onSelectFilter = onSelectFilter,
+        )
+        LazyColumn(
+            contentPadding = PaddingValues(
+                start = 20.dp,
+                end = 20.dp,
+                top = 12.dp,
+                bottom = 100.dp + WindowInsets.navigationBars.asPaddingValues()
+                    .calculateBottomPadding(),
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            if (books.isEmpty()) {
+                item {
+                    InkEmptyState(
+                        title = "该分组暂无书籍",
+                        subtitle = "切换其他分组看看，或把书籍加入当前分组",
+                        actionLabel = "查看全部",
+                        onAction = { onSelectFilter(ShelfFilter.All) },
+                    )
+                }
+            } else {
+                items(books, key = { it.bookUrl }) { book ->
+                    FeedBookCard(
+                        book = book,
+                        isRecentlyRead = continueBook?.bookUrl == book.bookUrl,
+                        onClick = { onOpenBook(book) },
+                        onLongClick = { onLongPressBook(book) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FeedShelfTabs(
+    selectedFilter: ShelfFilter,
+    filterEntries: List<ShelfFilterEntry>,
+    onSelectFilter: (ShelfFilter) -> Unit,
+) {
+    val colors = InkTheme.colors
+    Column(modifier = Modifier.fillMaxWidth()) {
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            items(filterEntries) { entry ->
+                val selected = entry.isSelected(selectedFilter)
+                val textColor by animateColorAsState(
+                    targetValue = if (selected) colors.accent else colors.inkSecondary,
+                    label = "shelfTabText",
+                )
+                val indicatorColor by animateColorAsState(
+                    targetValue = if (selected) colors.accent else colors.accent.copy(alpha = 0f),
+                    label = "shelfTabIndicator",
+                )
+                val indicatorWidth by animateDpAsState(
+                    targetValue = if (selected) 18.dp else 0.dp,
+                    animationSpec = tween(200),
+                    label = "shelfTabWidth",
+                )
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clickable { onSelectFilter(entry.filter) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = entry.label,
+                            color = textColor,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .width(indicatorWidth)
+                                .height(2.dp)
+                                .clip(RoundedCornerShape(1.dp))
+                                .background(indicatorColor),
+                        )
+                    }
+                }
+            }
+        }
+        HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FeedBookCard(
+    book: Book,
+    isRecentlyRead: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val colors = InkTheme.colors
+    val shape = RoundedCornerShape(18.dp)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = shape,
+        color = colors.surface,
+        shadowElevation = colors.cardElevation,
+        border = if (colors.family == InkThemeFamily.GALLERY) {
+            null
+        } else {
+            BorderStroke(0.5.dp, colors.line.copy(alpha = 0.7f))
+        },
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = onLongClick,
+                )
+                .padding(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            InkBookCover(
+                coverUrl = book.getDisplayCover(),
+                title = book.name,
+                author = book.author,
+                showDot = book.lastCheckCount > 0,
+                cornerRadius = 6.dp,
+                modifier = Modifier.size(width = 60.dp, height = 84.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = book.name,
+                        color = colors.ink,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (isRecentlyRead) {
+                        Text(
+                            text = "最近在读",
+                            color = colors.accent,
+                            fontSize = 10.5.sp,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.accentSoft)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = book.durChapterTitle?.takeIf { it.isNotBlank() } ?: "尚未开始阅读",
+                    color = colors.inkSecondary,
+                    fontSize = 12.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val remaining = remainingChapters(book)
+                    Text(
+                        text = if (remaining > 0) {
+                            "${book.author} · 剩 $remaining 章"
+                        } else {
+                            book.author
+                        },
+                        color = colors.inkTertiary,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = formatProgressText(book),
+                        color = colors.accent,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                InkProgressBar(
+                    fraction = bookProgressFraction(book),
+                    height = 3.dp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InkProgressBar(
+    fraction: Float,
+    height: Dp,
+) {
+    val colors = InkTheme.colors
+    val shape = RoundedCornerShape(height / 2)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(height)
+            .clip(shape)
+            .background(colors.line),
+    ) {
+        val safeFraction = fraction.coerceIn(0f, 1f)
+        if (safeFraction > 0f) {
+            Box(
                 modifier = Modifier
-                    .clip(CircleShape)
-                    .background(colors.ink)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .fillMaxWidth(safeFraction)
+                    .height(height)
+                    .clip(shape)
+                    .background(colors.accent),
             )
         }
     }
+}
+
+private fun remainingChapters(book: Book): Int {
+    if (book.totalChapterNum <= 0) return 0
+    return (book.totalChapterNum - (book.durChapterIndex + 1)).coerceAtLeast(0)
+}
+
+private fun bookProgressFraction(book: Book): Float {
+    if (book.durChapterIndex <= 0 && book.durChapterTime <= 0L) return 0f
+    val total = book.totalChapterNum
+    if (total <= 0) return 0f
+    return ((book.durChapterIndex + 1).toFloat() / total.toFloat()).coerceIn(0f, 1f)
+}
+
+private fun stageProgressLabel(book: Book): String {
+    val total = book.totalChapterNum
+    if (total <= 0) {
+        val chapter = book.durChapterIndex + 1
+        return "正在精读 · 第 $chapter 章"
+    }
+    val percent = (((book.durChapterIndex + 1).toFloat() / total.toFloat()) * 100f)
+        .roundToInt()
+        .coerceIn(1, 100)
+    return "正在精读 · $percent%"
 }
 
 private fun formatProgressText(book: Book): String {

@@ -1,6 +1,7 @@
 package io.legado.app.inkpaper.design
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.core.content.edit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -8,6 +9,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import splitties.init.appCtx
 
+@Deprecated("Use InkThemeFamily and InkAppearanceMode instead")
 enum class InkThemePreset(
     val key: String,
     val label: String,
@@ -24,88 +26,268 @@ enum class InkThemePreset(
     }
 }
 
-data class InkUiPrefs(
-    val followSystem: Boolean = true,
-    val selectedPreset: InkThemePreset = InkThemePreset.PAPER,
-    val darkPreset: InkThemePreset = InkThemePreset.INK_NIGHT,
-    val bookshelfGrid: Boolean = true,
-    val showContinueCard: Boolean = true,
-)
+enum class InkThemeFamily(val key: String, val label: String, val subtitle: String) {
+    STUDY("study", "温润书房", "暖宣纸 · 松烟墨 · 印泥红"),
+    GALLERY("gallery", "现代画廊", "清透留白 · 柔投影 · 松林青"),
+    TEAHOUSE("teahouse", "旧书店护眼", "暖茶米纸 · 低刺激 · 豆沙绿");
 
-object InkThemeController {
-
-    private const val PREFS_NAME = "inkpaper_prefs"
-    private const val KEY_FOLLOW_SYSTEM = "follow_system"
-    private const val KEY_SELECTED_PRESET = "selected_preset"
-    private const val KEY_DARK_PRESET = "dark_preset"
-    private const val KEY_BOOKSHELF_GRID = "bookshelf_grid"
-    private const val KEY_SHOW_CONTINUE_CARD = "show_continue_card"
-
-    private val sp by lazy {
-        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    companion object {
+        fun fromKey(key: String?): InkThemeFamily =
+            entries.firstOrNull { it.key == key } ?: STUDY
     }
+}
+
+enum class InkAppearanceMode(val key: String, val label: String) {
+    SYSTEM("system", "跟随系统"),
+    LIGHT("light", "日间"),
+    DARK("dark", "夜间");
+
+    companion object {
+        fun fromKey(key: String?): InkAppearanceMode =
+            entries.firstOrNull { it.key == key } ?: SYSTEM
+    }
+}
+
+enum class BookshelfLayoutMode(val key: String, val label: String) {
+    STUDY_STAGE("study_stage", "书房视图"),
+    FEED_LIST("feed_list", "信息流视图");
+
+    companion object {
+        fun fromKey(key: String?): BookshelfLayoutMode =
+            entries.firstOrNull { it.key == key } ?: STUDY_STAGE
+    }
+}
+
+data class InkUiPrefs(
+    val family: InkThemeFamily = InkThemeFamily.STUDY,
+    val appearanceMode: InkAppearanceMode = InkAppearanceMode.SYSTEM,
+    val bookshelfLayoutMode: BookshelfLayoutMode = BookshelfLayoutMode.STUDY_STAGE,
+    val showContinueCard: Boolean = true,
+) {
+    val bookshelfGrid: Boolean
+        get() = bookshelfLayoutMode == BookshelfLayoutMode.STUDY_STAGE
+
+    val followSystem: Boolean
+        get() = appearanceMode == InkAppearanceMode.SYSTEM
+
+    @Suppress("DEPRECATION")
+    val darkPreset: InkThemePreset
+        get() = InkThemePreset.INK_NIGHT
+
+    @Suppress("DEPRECATION")
+    val selectedPreset: InkThemePreset
+        get() = when {
+            family == InkThemeFamily.GALLERY && appearanceMode == InkAppearanceMode.LIGHT ->
+                InkThemePreset.MIST
+
+            appearanceMode == InkAppearanceMode.DARK -> InkThemePreset.INK_NIGHT
+            else -> InkThemePreset.PAPER
+        }
+}
+
+internal class InkThemePrefsStore(private val sp: SharedPreferences) {
 
     private val _prefs = MutableStateFlow(loadPrefs())
     val prefs: StateFlow<InkUiPrefs> = _prefs.asStateFlow()
 
+    @Suppress("DEPRECATION")
     private fun loadPrefs(): InkUiPrefs {
-        val selected = InkThemePreset.fromKey(sp.getString(KEY_SELECTED_PRESET, InkThemePreset.PAPER.key))
-        val dark = InkThemePreset.fromKey(sp.getString(KEY_DARK_PRESET, InkThemePreset.INK_NIGHT.key))
-            .takeIf { it.isDark } ?: InkThemePreset.INK_NIGHT
+        val family = if (sp.contains(InkThemeController.KEY_THEME_FAMILY)) {
+            InkThemeFamily.fromKey(sp.getString(InkThemeController.KEY_THEME_FAMILY, null))
+        } else {
+            when (sp.getString(InkThemeController.KEY_SELECTED_PRESET, null)) {
+                InkThemePreset.PAPER.key -> InkThemeFamily.STUDY
+                InkThemePreset.MIST.key -> InkThemeFamily.GALLERY
+                InkThemePreset.INK_NIGHT.key, InkThemePreset.AMOLED.key -> InkThemeFamily.STUDY
+                else -> InkThemeFamily.STUDY
+            }
+        }
+
+        val appearanceMode = when {
+            sp.contains(InkThemeController.KEY_APPEARANCE_MODE) ->
+                InkAppearanceMode.fromKey(
+                    sp.getString(InkThemeController.KEY_APPEARANCE_MODE, null)
+                )
+
+            sp.contains(InkThemeController.KEY_FOLLOW_SYSTEM) -> {
+                if (sp.getBoolean(InkThemeController.KEY_FOLLOW_SYSTEM, true)) {
+                    InkAppearanceMode.SYSTEM
+                } else {
+                    when (sp.getString(InkThemeController.KEY_SELECTED_PRESET, null)) {
+                        InkThemePreset.INK_NIGHT.key, InkThemePreset.AMOLED.key ->
+                            InkAppearanceMode.DARK
+
+                        else -> InkAppearanceMode.LIGHT
+                    }
+                }
+            }
+
+            else -> InkAppearanceMode.SYSTEM
+        }
+
+        val bookshelfLayoutMode = if (sp.contains(InkThemeController.KEY_BOOKSHELF_LAYOUT_MODE)) {
+            BookshelfLayoutMode.fromKey(
+                sp.getString(InkThemeController.KEY_BOOKSHELF_LAYOUT_MODE, null)
+            )
+        } else {
+            if (sp.getBoolean(InkThemeController.KEY_BOOKSHELF_GRID, true)) {
+                BookshelfLayoutMode.STUDY_STAGE
+            } else {
+                BookshelfLayoutMode.FEED_LIST
+            }
+        }
+
         return InkUiPrefs(
-            followSystem = sp.getBoolean(KEY_FOLLOW_SYSTEM, true),
-            selectedPreset = selected,
-            darkPreset = dark,
-            bookshelfGrid = sp.getBoolean(KEY_BOOKSHELF_GRID, true),
-            showContinueCard = sp.getBoolean(KEY_SHOW_CONTINUE_CARD, true),
+            family = family,
+            appearanceMode = appearanceMode,
+            bookshelfLayoutMode = bookshelfLayoutMode,
+            showContinueCard = sp.getBoolean(InkThemeController.KEY_SHOW_CONTINUE_CARD, true),
         )
     }
 
-    fun selectPreset(preset: InkThemePreset) {
+    fun setThemeFamily(family: InkThemeFamily) {
         _prefs.update { current ->
-            val updated = current.copy(
-                followSystem = false,
-                selectedPreset = preset,
-                darkPreset = if (preset.isDark) preset else current.darkPreset,
-            )
+            sp.edit { putString(InkThemeController.KEY_THEME_FAMILY, family.key) }
+            current.copy(family = family)
+        }
+    }
+
+    fun setAppearanceMode(mode: InkAppearanceMode) {
+        _prefs.update { current ->
+            sp.edit { putString(InkThemeController.KEY_APPEARANCE_MODE, mode.key) }
+            current.copy(appearanceMode = mode)
+        }
+    }
+
+    fun setBookshelfLayoutMode(mode: BookshelfLayoutMode) {
+        _prefs.update { current ->
             sp.edit {
-                putBoolean(KEY_FOLLOW_SYSTEM, false)
-                putString(KEY_SELECTED_PRESET, preset.key)
+                putString(InkThemeController.KEY_BOOKSHELF_LAYOUT_MODE, mode.key)
+                putBoolean(
+                    InkThemeController.KEY_BOOKSHELF_GRID,
+                    mode == BookshelfLayoutMode.STUDY_STAGE,
+                )
+            }
+            current.copy(bookshelfLayoutMode = mode)
+        }
+    }
+
+    fun setShowContinueCard(show: Boolean) {
+        _prefs.update { current ->
+            sp.edit { putBoolean(InkThemeController.KEY_SHOW_CONTINUE_CARD, show) }
+            current.copy(showContinueCard = show)
+        }
+    }
+
+    fun isDarkResolved(systemDark: Boolean): Boolean = when (_prefs.value.appearanceMode) {
+        InkAppearanceMode.SYSTEM -> systemDark
+        InkAppearanceMode.LIGHT -> false
+        InkAppearanceMode.DARK -> true
+    }
+
+    @Suppress("DEPRECATION")
+    fun selectPreset(preset: InkThemePreset) {
+        val family = when (preset) {
+            InkThemePreset.PAPER -> InkThemeFamily.STUDY
+            InkThemePreset.MIST -> InkThemeFamily.GALLERY
+            InkThemePreset.INK_NIGHT, InkThemePreset.AMOLED -> InkThemeFamily.STUDY
+        }
+        val mode = if (preset.isDark) InkAppearanceMode.DARK else InkAppearanceMode.LIGHT
+        _prefs.update { current ->
+            val updated = current.copy(family = family, appearanceMode = mode)
+            sp.edit {
+                putString(InkThemeController.KEY_THEME_FAMILY, family.key)
+                putString(InkThemeController.KEY_APPEARANCE_MODE, mode.key)
+                putBoolean(InkThemeController.KEY_FOLLOW_SYSTEM, false)
+                putString(InkThemeController.KEY_SELECTED_PRESET, preset.key)
                 if (preset.isDark) {
-                    putString(KEY_DARK_PRESET, preset.key)
+                    putString(InkThemeController.KEY_DARK_PRESET, preset.key)
                 }
             }
             updated
         }
     }
 
+    @Suppress("DEPRECATION")
     fun setFollowSystem(enabled: Boolean) {
         _prefs.update { current ->
-            sp.edit { putBoolean(KEY_FOLLOW_SYSTEM, enabled) }
-            current.copy(followSystem = enabled)
+            val mode = if (enabled) {
+                InkAppearanceMode.SYSTEM
+            } else if (current.selectedPreset.isDark) {
+                InkAppearanceMode.DARK
+            } else {
+                InkAppearanceMode.LIGHT
+            }
+            sp.edit {
+                putBoolean(InkThemeController.KEY_FOLLOW_SYSTEM, enabled)
+                putString(InkThemeController.KEY_APPEARANCE_MODE, mode.key)
+            }
+            current.copy(appearanceMode = mode)
         }
     }
 
     fun setBookshelfGrid(grid: Boolean) {
-        _prefs.update { current ->
-            sp.edit { putBoolean(KEY_BOOKSHELF_GRID, grid) }
-            current.copy(bookshelfGrid = grid)
-        }
+        setBookshelfLayoutMode(
+            if (grid) BookshelfLayoutMode.STUDY_STAGE else BookshelfLayoutMode.FEED_LIST
+        )
     }
 
-    fun setShowContinueCard(show: Boolean) {
-        _prefs.update { current ->
-            sp.edit { putBoolean(KEY_SHOW_CONTINUE_CARD, show) }
-            current.copy(showContinueCard = show)
-        }
-    }
-
+    @Suppress("DEPRECATION")
     fun resolvePreset(systemDark: Boolean): InkThemePreset {
         val current = _prefs.value
-        return if (current.followSystem) {
-            if (systemDark) current.darkPreset else InkThemePreset.PAPER
-        } else {
-            current.selectedPreset
+        return when (current.appearanceMode) {
+            InkAppearanceMode.SYSTEM ->
+                if (systemDark) InkThemePreset.INK_NIGHT else InkThemePreset.PAPER
+
+            InkAppearanceMode.DARK -> InkThemePreset.INK_NIGHT
+            InkAppearanceMode.LIGHT -> current.selectedPreset
         }
     }
+}
+
+object InkThemeController {
+
+    internal const val PREFS_NAME = "inkpaper_prefs"
+    internal const val KEY_THEME_FAMILY = "theme_family"
+    internal const val KEY_APPEARANCE_MODE = "appearance_mode"
+    internal const val KEY_BOOKSHELF_LAYOUT_MODE = "bookshelf_layout_mode"
+
+    // Legacy keys, kept for downward-compatible migration.
+    internal const val KEY_FOLLOW_SYSTEM = "follow_system"
+    internal const val KEY_SELECTED_PRESET = "selected_preset"
+    internal const val KEY_DARK_PRESET = "dark_preset"
+    internal const val KEY_BOOKSHELF_GRID = "bookshelf_grid"
+    internal const val KEY_SHOW_CONTINUE_CARD = "show_continue_card"
+
+    private val store by lazy {
+        InkThemePrefsStore(appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+    }
+
+    val prefs: StateFlow<InkUiPrefs>
+        get() = store.prefs
+
+    fun setThemeFamily(family: InkThemeFamily) = store.setThemeFamily(family)
+
+    fun setAppearanceMode(mode: InkAppearanceMode) = store.setAppearanceMode(mode)
+
+    fun setBookshelfLayoutMode(mode: BookshelfLayoutMode) = store.setBookshelfLayoutMode(mode)
+
+    fun setShowContinueCard(show: Boolean) = store.setShowContinueCard(show)
+
+    fun isDarkResolved(systemDark: Boolean): Boolean = store.isDarkResolved(systemDark)
+
+    @Deprecated("Use InkThemeFamily and InkAppearanceMode instead")
+    @Suppress("DEPRECATION")
+    fun selectPreset(preset: InkThemePreset) = store.selectPreset(preset)
+
+    @Deprecated("Use InkThemeFamily and InkAppearanceMode instead")
+    @Suppress("DEPRECATION")
+    fun setFollowSystem(enabled: Boolean) = store.setFollowSystem(enabled)
+
+    @Deprecated("Use InkThemeFamily and InkAppearanceMode instead")
+    fun setBookshelfGrid(grid: Boolean) = store.setBookshelfGrid(grid)
+
+    @Deprecated("Use InkThemeFamily and InkAppearanceMode instead")
+    @Suppress("DEPRECATION")
+    fun resolvePreset(systemDark: Boolean): InkThemePreset = store.resolvePreset(systemDark)
 }

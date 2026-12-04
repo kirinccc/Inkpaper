@@ -1,37 +1,54 @@
 package io.legado.app.inkpaper.navigation
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook as MenuBookFilled
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
+import androidx.compose.material.icons.filled.Explore as ExploreFilled
+import androidx.compose.material.icons.filled.GraphicEq as GraphicEqFilled
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.PersonOutline
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -42,6 +59,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import io.legado.app.R
 import io.legado.app.inkpaper.design.InkTheme
 import io.legado.app.inkpaper.ui.bookdetail.InkBookDetailScreen
 import io.legado.app.inkpaper.ui.bookshelf.InkBookshelfScreen
@@ -57,6 +75,7 @@ import io.legado.app.inkpaper.ui.settings.InkReadHabitsScreen
 import io.legado.app.inkpaper.ui.settings.InkReplaceRulesScreen
 import io.legado.app.inkpaper.ui.sources.InkBookSourcesScreen
 import io.legado.app.inkpaper.ui.studio.InkAudioStudioScreen
+import io.legado.app.utils.toastOnUi
 
 private object InkRoute {
     const val BOOKSHELF = "bookshelf"
@@ -80,75 +99,104 @@ private object InkRoute {
     fun explore(sourceUrl: String): String = "explore/${InkNavCache.encodeKey(sourceUrl)}"
 }
 
+private val mainTabRoutes = setOf(
+    InkRoute.BOOKSHELF,
+    InkRoute.DISCOVER,
+    InkRoute.AUDIO_STUDIO,
+    InkRoute.ME,
+)
+
 private data class InkTabItem(
     val route: String,
     val label: String,
     val icon: ImageVector,
+    val selectedIcon: ImageVector,
 )
 
 private val mainTabs = listOf(
-    InkTabItem(InkRoute.BOOKSHELF, "书架", Icons.AutoMirrored.Outlined.MenuBook),
-    InkTabItem(InkRoute.DISCOVER, "发现", Icons.Outlined.Explore),
-    InkTabItem(InkRoute.AUDIO_STUDIO, "有声书", Icons.Outlined.GraphicEq),
-    InkTabItem(InkRoute.ME, "我的", Icons.Outlined.PersonOutline),
+    InkTabItem(
+        InkRoute.BOOKSHELF,
+        "书架",
+        Icons.AutoMirrored.Outlined.MenuBook,
+        Icons.AutoMirrored.Filled.MenuBookFilled,
+    ),
+    InkTabItem(InkRoute.DISCOVER, "发现", Icons.Outlined.Explore, Icons.Filled.ExploreFilled),
+    InkTabItem(
+        InkRoute.AUDIO_STUDIO,
+        "有声书",
+        Icons.Outlined.GraphicEq,
+        Icons.Filled.GraphicEqFilled,
+    ),
+    InkTabItem(InkRoute.ME, "我的", Icons.Outlined.PersonOutline, Icons.Filled.Person),
 )
 
 @Composable
 fun InkAppRoot(
-    onTabRouteChanged: (String?) -> Unit = {},
+    onExitApp: () -> Unit = {},
 ) {
     val colors = InkTheme.colors
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
-    onTabRouteChanged(currentRoute)
 
-    val showBottomBar = currentRoute in setOf(
-        InkRoute.BOOKSHELF,
-        InkRoute.DISCOVER,
-        InkRoute.AUDIO_STUDIO,
-        InkRoute.ME,
-    )
-
-    Scaffold(
-        containerColor = colors.bg,
-        bottomBar = {
-            if (showBottomBar) {
-                InkBottomBar(
-                    currentRoute = currentRoute,
-                    onSelectTab = { route ->
-                        navController.navigate(route) {
-                            popUpTo(navController.graph.findStartDestination().id) {
-                                saveState = true
-                            }
-                            launchSingleTop = true
-                            restoreState = true
-                        }
-                    },
-                )
-            }
-        },
-    ) { innerPadding ->
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.bg),
+    ) {
         NavHost(
             navController = navController,
             startDestination = InkRoute.BOOKSHELF,
             enterTransition = {
-                fadeIn(tween(200)) + slideInHorizontally(tween(220)) { it / 14 }
+                val isTabSwitch = initialState.destination.route in mainTabRoutes &&
+                    targetState.destination.route in mainTabRoutes
+                if (isTabSwitch) {
+                    fadeIn(tween(180))
+                } else {
+                    slideInHorizontally(tween(240)) { it / 10 } + fadeIn(tween(200))
+                }
             },
             exitTransition = {
-                fadeOut(tween(160))
+                val isTabSwitch = initialState.destination.route in mainTabRoutes &&
+                    targetState.destination.route in mainTabRoutes
+                if (isTabSwitch) {
+                    fadeOut(tween(140))
+                } else {
+                    fadeOut(tween(160))
+                }
             },
             popEnterTransition = {
-                fadeIn(tween(200))
+                val isTabSwitch = initialState.destination.route in mainTabRoutes &&
+                    targetState.destination.route in mainTabRoutes
+                if (isTabSwitch) {
+                    fadeIn(tween(180))
+                } else {
+                    fadeIn(tween(200))
+                }
             },
             popExitTransition = {
-                fadeOut(tween(180)) + slideOutHorizontally(tween(200)) { it / 14 }
+                val isTabSwitch = initialState.destination.route in mainTabRoutes &&
+                    targetState.destination.route in mainTabRoutes
+                if (isTabSwitch) {
+                    fadeOut(tween(140))
+                } else {
+                    slideOutHorizontally(tween(200)) { it / 10 } + fadeOut(tween(160))
+                }
             },
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(bottom = innerPadding.calculateBottomPadding()),
+            modifier = Modifier.fillMaxSize(),
         ) {
             composable(InkRoute.BOOKSHELF) {
+                val context = LocalContext.current
+                var exitTime by remember { mutableLongStateOf(0L) }
+                BackHandler(enabled = currentRoute == InkRoute.BOOKSHELF) {
+                    val now = System.currentTimeMillis()
+                    if (now - exitTime > 2000L) {
+                        context.toastOnUi(R.string.double_click_exit)
+                        exitTime = now
+                    } else {
+                        onExitApp()
+                    }
+                }
                 InkBookshelfScreen(
                     onOpenSearch = { navController.navigate(InkRoute.search()) },
                     onOpenDetail = { book ->
@@ -258,55 +306,96 @@ fun InkAppRoot(
                 InkAdvancedToolsScreen(onBack = { navController.popBackStack() })
             }
         }
+
+        AnimatedVisibility(
+            visible = currentRoute in mainTabRoutes,
+            enter = slideInVertically(tween(240)) { it } + fadeIn(tween(180)),
+            exit = slideOutVertically(tween(200)) { it } + fadeOut(tween(150)),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            InkFloatingDock(
+                currentRoute = currentRoute,
+                onSelectTab = { route ->
+                    navController.navigate(route) {
+                        popUpTo(navController.graph.findStartDestination().id) {
+                            saveState = true
+                        }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                },
+            )
+        }
     }
 }
 
 @Composable
-private fun InkBottomBar(
+private fun InkFloatingDock(
     currentRoute: String?,
     onSelectTab: (String) -> Unit,
 ) {
     val colors = InkTheme.colors
-    Column(
+    val haptic = LocalHapticFeedback.current
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.surface)
-            .navigationBarsPadding(),
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 12.dp),
     ) {
-        HorizontalDivider(thickness = 0.5.dp, color = colors.line)
-        Row(
+        Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(60.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .height(64.dp),
+            shape = RoundedCornerShape(32.dp),
+            color = colors.surface.copy(alpha = 0.96f),
+            shadowElevation = 10.dp,
+            border = BorderStroke(0.5.dp, colors.line),
         ) {
-            mainTabs.forEach { tab ->
-                val selected = currentRoute == tab.route
-                val tint = if (selected) colors.ink else colors.inkSecondary
-                val interactionSource = remember { MutableInteractionSource() }
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable(
-                            interactionSource = interactionSource,
-                            indication = null,
-                        ) { onSelectTab(tab.route) }
-                        .padding(vertical = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    Icon(
-                        imageVector = tab.icon,
-                        contentDescription = tab.label,
-                        tint = tint,
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Text(
-                        text = tab.label,
-                        color = tint,
-                        fontSize = 11.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                    )
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                mainTabs.forEach { tab ->
+                    val selected = currentRoute == tab.route
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(
+                                    if (selected) colors.accentSoft else Color.Transparent,
+                                )
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelectTab(tab.route)
+                                }
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (selected) tab.selectedIcon else tab.icon,
+                                contentDescription = tab.label,
+                                tint = if (selected) colors.accent else colors.inkSecondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = tab.label,
+                                color = if (selected) colors.accent else colors.inkSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) {
+                                    FontWeight.SemiBold
+                                } else {
+                                    FontWeight.Normal
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }

@@ -12,8 +12,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
@@ -30,6 +32,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -106,6 +109,13 @@ fun InkMoreTypographySheet(
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = colors.surface,
         contentColor = colors.ink,
+        scrimColor = Color.Transparent,
+        dragHandle = {
+            Column {
+                HorizontalDivider(thickness = 0.5.dp, color = colors.line)
+                BottomSheetDefaults.DragHandle(color = colors.line)
+            }
+        },
     ) {
         Column(
             modifier = Modifier
@@ -139,8 +149,8 @@ fun InkMoreTypographySheet(
                     },
                     valueRange = 8f..40f,
                     colors = SliderDefaults.colors(
-                        thumbColor = colors.ink,
-                        activeTrackColor = colors.ink,
+                        thumbColor = colors.accent,
+                        activeTrackColor = colors.accent,
                         inactiveTrackColor = colors.line,
                     ),
                     modifier = Modifier.weight(1f),
@@ -165,8 +175,8 @@ fun InkMoreTypographySheet(
                     },
                     valueRange = 0f..32f,
                     colors = SliderDefaults.colors(
-                        thumbColor = colors.ink,
-                        activeTrackColor = colors.ink,
+                        thumbColor = colors.accent,
+                        activeTrackColor = colors.accent,
                         inactiveTrackColor = colors.line,
                     ),
                     modifier = Modifier.weight(1f),
@@ -190,8 +200,8 @@ fun InkMoreTypographySheet(
                     },
                     valueRange = -0.05f..0.30f,
                     colors = SliderDefaults.colors(
-                        thumbColor = colors.ink,
-                        activeTrackColor = colors.ink,
+                        thumbColor = colors.accent,
+                        activeTrackColor = colors.accent,
                         inactiveTrackColor = colors.line,
                     ),
                     modifier = Modifier.weight(1f),
@@ -285,8 +295,8 @@ fun InkMoreTypographySheet(
                     },
                     valueRange = 0f..16f,
                     colors = SliderDefaults.colors(
-                        thumbColor = colors.ink,
-                        activeTrackColor = colors.ink,
+                        thumbColor = colors.accent,
+                        activeTrackColor = colors.accent,
                         inactiveTrackColor = colors.line,
                     ),
                     modifier = Modifier.weight(1f),
@@ -358,8 +368,8 @@ fun InkMoreTypographySheet(
                     },
                     valueRange = 1f..60f,
                     colors = SliderDefaults.colors(
-                        thumbColor = colors.ink,
-                        activeTrackColor = colors.ink,
+                        thumbColor = colors.accent,
+                        activeTrackColor = colors.accent,
                         inactiveTrackColor = colors.line,
                     ),
                     modifier = Modifier.weight(1f),

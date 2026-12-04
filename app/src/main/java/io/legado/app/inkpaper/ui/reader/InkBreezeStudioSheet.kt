@@ -62,7 +62,6 @@ fun InkBreezeConfigSheet(
     onDismiss: () -> Unit,
     currentBook: Book? = null,
     currentChapterIndex: Int = 0,
-    onOpenLegacyEngines: (() -> Unit)? = null,
 ) {
     val colors = InkTheme.colors
     val scope = rememberCoroutineScope()
@@ -87,8 +86,6 @@ fun InkBreezeConfigSheet(
     var localChapterCount by remember(bookHash) { mutableStateOf(0) }
     var pcReadyCount by remember(bookHash) { mutableStateOf<Int?>(null) }
     var pcProbed by remember(bookHash) { mutableStateOf(false) }
-
-    val legacyEngines = onOpenLegacyEngines
 
     LaunchedEffect(refreshTick, taskState.completedVersion) {
         val loaded = withContext(Dispatchers.IO) { loadStudioCachedBooks() }
@@ -125,12 +122,7 @@ fun InkBreezeConfigSheet(
                     text = "PC 有声书工作台", color = colors.ink, fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
                 )
-                if (legacyEngines != null) {
-                    TextButton(onClick = legacyEngines) {
-                        Text("切换引擎", color = colors.inkSecondary, fontSize = 12.5.sp)
-                    }
-                }
-                IconButton(onClick = onDismiss) {
+                IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
                     Icon(Icons.Outlined.Close, "关闭", tint = colors.inkSecondary, modifier = Modifier.size(20.dp))
                 }
             }

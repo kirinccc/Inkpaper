@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -23,7 +24,6 @@ import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.FastForward
 import androidx.compose.material.icons.outlined.FastRewind
-import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.SkipNext
@@ -32,8 +32,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -49,18 +47,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.legado.app.data.entities.Book
-import io.legado.app.help.config.AppConfig
 import io.legado.app.inkpaper.design.InkCardGroup
 import io.legado.app.inkpaper.design.InkFilterChip
 import io.legado.app.inkpaper.design.InkListRow
-import io.legado.app.inkpaper.design.InkSwitch
 import io.legado.app.inkpaper.design.InkTheme
 import io.legado.app.inkpaper.tts.BreezeLiveStatus
 import io.legado.app.inkpaper.tts.BreezePackManager
@@ -73,7 +71,6 @@ import io.legado.app.service.BaseReadAloudService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
-import kotlin.math.roundToInt
 
 private val breezeNoticeStates = setOf(
     BreezePlaybackState.PC_UNCONFIGURED,
@@ -87,30 +84,24 @@ private val breezeNoticeStates = setOf(
 @Composable
 fun InkReadAloudSheet(
     onDismiss: () -> Unit,
-    onOpenEngineDialog: () -> Unit,
     onOpenReaderMenu: (() -> Unit)? = null,
     onBackToSpeechPosition: (() -> Unit)? = null,
 ) {
     val colors = InkTheme.colors
     val serifFont = InkTheme.serifFont
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
 
     val breezeStatus by BreezePlaybackTracker.status.collectAsStateWithLifecycle()
     val configVersion by BreezeTtsConfig.configVersion.collectAsStateWithLifecycle()
 
     var isPlaying by remember { mutableStateOf(BaseReadAloudService.isPlay()) }
-    var followSys by remember { mutableStateOf(AppConfig.ttsFlowSys) }
-    var speechRate by remember { mutableIntStateOf(AppConfig.ttsSpeechRate.coerceIn(1, 25)) }
     var breezeSpeed by remember(configVersion) { mutableFloatStateOf(BreezeTtsConfig.speedMultiplier) }
     var timerMinutes by remember { mutableIntStateOf(BaseReadAloudService.timeMinute) }
     var chapterStop by remember { mutableIntStateOf(BaseReadAloudService.chapterToStop) }
     var followingPosition by remember { mutableStateOf(ReadAloud.followReadAloudPosition) }
     var chapterTitle by remember { mutableStateOf(ReadBook.curTextChapter?.title.orEmpty()) }
 
-    val isBreezeEngine = remember(configVersion) {
-        ReadAloud.ttsEngine == BreezeTtsConfig.ENGINE_ID
-    }
-    val engineName = remember(configVersion) { ReadAloud.getEngineName(context) }
     val currentBook = ReadBook.book
 
     var showBreezeStudio by remember { mutableStateOf(false) }
@@ -148,7 +139,7 @@ fun InkReadAloudSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (isBreezeEngine) "离线有声书" else "听书",
+                        text = "离线有声书",
                         color = colors.ink,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -162,7 +153,7 @@ fun InkReadAloudSheet(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (isBreezeEngine && breezeStatus.speaker.isNotBlank()) {
+                    if (breezeStatus.speaker.isNotBlank()) {
                         val nowPlaying = buildString {
                             append(breezeStatus.speaker)
                             if (breezeStatus.voiceName.isNotBlank()) {
@@ -185,43 +176,51 @@ fun InkReadAloudSheet(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (onOpenReaderMenu != null) {
-                        Text(
-                            text = "阅读菜单",
-                            color = colors.ink,
-                            fontSize = 13.sp,
+                        Box(
                             modifier = Modifier
                                 .clip(CircleShape)
                                 .clickable {
                                     onDismiss()
                                     onOpenReaderMenu()
                                 }
+                                .defaultMinSize(minHeight = 44.dp)
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "阅读菜单",
+                                color = colors.ink,
+                                fontSize = 13.sp,
+                            )
+                        }
                     }
-                    Text(
-                        text = "退出",
-                        color = colors.inkSecondary,
-                        fontSize = 13.sp,
+                    Box(
                         modifier = Modifier
                             .clip(CircleShape)
                             .clickable {
                                 ReadAloud.stop(context)
                                 onDismiss()
                             }
+                            .defaultMinSize(minHeight = 44.dp)
                             .padding(horizontal = 10.dp, vertical = 6.dp),
-                    )
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "退出",
+                            color = colors.inkSecondary,
+                            fontSize = 13.sp,
+                        )
+                    }
                 }
             }
 
-            if (isBreezeEngine) {
-                BreezeStatusNotice(
-                    status = breezeStatus,
-                    book = currentBook,
-                    chapterIndex = ReadBook.durChapterIndex,
-                    onOpenStudio = { showBreezeStudio = true },
-                    onRetry = { ReadBook.readAloud() },
-                )
-            }
+            BreezeStatusNotice(
+                status = breezeStatus,
+                book = currentBook,
+                chapterIndex = ReadBook.durChapterIndex,
+                onOpenStudio = { showBreezeStudio = true },
+                onRetry = { ReadBook.readAloud() },
+            )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -254,8 +253,11 @@ fun InkReadAloudSheet(
                     modifier = Modifier
                         .size(56.dp)
                         .clip(CircleShape)
-                        .background(colors.ink)
+                        .background(
+                            if (colors.useTonalPrimary) colors.accentSoft else colors.accent
+                        )
                         .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             if (!BaseReadAloudService.isRun) {
                                 ReadBook.readAloud()
                                 isPlaying = true
@@ -272,7 +274,7 @@ fun InkReadAloudSheet(
                     Icon(
                         imageVector = if (isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
                         contentDescription = if (isPlaying) "暂停" else "播放",
-                        tint = colors.inkOnSolid,
+                        tint = if (colors.useTonalPrimary) colors.accent else colors.inkOnSolid,
                         modifier = Modifier.size(28.dp),
                     )
                 }
@@ -328,75 +330,35 @@ fun InkReadAloudSheet(
                 }
             }
 
-            if (isBreezeEngine) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text("本地无损倍速", color = colors.inkSecondary, fontSize = 13.sp)
-                        Text(
-                            text = String.format(Locale.getDefault(), "%.2fx", breezeSpeed),
-                            color = colors.ink,
-                            fontFamily = serifFont,
-                            fontSize = 12.5.sp,
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f).forEach { speed ->
-                            val label = if (speed == 1.0f) "1.0x" else "${speed}x"
-                            InkFilterChip(
-                                text = label,
-                                selected = kotlin.math.abs(breezeSpeed - speed) < 0.03f,
-                                onClick = {
-                                    breezeSpeed = speed
-                                    BreezeTtsConfig.speedMultiplier = speed
-                                    ReadAloud.upTtsSpeechRate(context)
-                                },
-                            )
-                        }
-                    }
-                }
-            } else {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("语速", color = colors.inkSecondary, fontSize = 13.sp)
-                    Slider(
-                        value = speechRate.toFloat(),
-                        enabled = !followSys,
-                        onValueChange = { speechRate = it.roundToInt() },
-                        onValueChangeFinished = {
-                            AppConfig.ttsSpeechRate = speechRate
-                            ReadAloud.upTtsSpeechRate(context)
-                        },
-                        valueRange = 1f..25f,
-                        colors = SliderDefaults.colors(
-                            thumbColor = colors.ink,
-                            activeTrackColor = colors.ink,
-                            inactiveTrackColor = colors.line,
-                        ),
-                        modifier = Modifier.weight(1f),
-                    )
+                    Text("本地无损倍速", color = colors.inkSecondary, fontSize = 13.sp)
                     Text(
-                        text = if (followSys) "系统" else "$speechRate",
+                        text = String.format(Locale.getDefault(), "%.2fx", breezeSpeed),
                         color = colors.ink,
                         fontFamily = serifFont,
                         fontSize = 12.5.sp,
                     )
-                    InkSwitch(
-                        checked = followSys,
-                        onCheckedChange = { enabled ->
-                            followSys = enabled
-                            AppConfig.ttsFlowSys = enabled
-                            ReadAloud.upTtsSpeechRate(context)
-                        },
-                    )
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f).forEach { speed ->
+                        val label = if (speed == 1.0f) "1.0x" else "${speed}x"
+                        InkFilterChip(
+                            text = label,
+                            selected = kotlin.math.abs(breezeSpeed - speed) < 0.03f,
+                            onClick = {
+                                breezeSpeed = speed
+                                BreezeTtsConfig.speedMultiplier = speed
+                                ReadAloud.upTtsSpeechRate(context)
+                            },
+                        )
+                    }
                 }
             }
 
@@ -460,32 +422,8 @@ fun InkReadAloudSheet(
                             tint = colors.inkSecondary,
                         )
                     },
-                    onClick = { showBreezeStudio = true },
-                )
-
-                InkListRow(
-                    title = "切换朗读引擎",
-                    subtitle = engineName.ifBlank { "系统默认引擎" },
-                    leading = {
-                        Icon(
-                            imageVector = Icons.Outlined.GraphicEq,
-                            contentDescription = null,
-                            tint = colors.inkSecondary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    },
-                    trailing = {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = colors.inkSecondary,
-                        )
-                    },
                     showDivider = false,
-                    onClick = {
-                        onDismiss()
-                        onOpenEngineDialog()
-                    },
+                    onClick = { showBreezeStudio = true },
                 )
             }
             Spacer(modifier = Modifier.height(4.dp))
@@ -497,10 +435,6 @@ fun InkReadAloudSheet(
             onDismiss = { showBreezeStudio = false },
             currentBook = ReadBook.book,
             currentChapterIndex = ReadBook.durChapterIndex,
-            onOpenLegacyEngines = {
-                onDismiss()
-                onOpenEngineDialog()
-            },
         )
     }
 }
@@ -659,10 +593,20 @@ private fun PaperActionButton(
     emphasized: Boolean = false,
 ) {
     val colors = InkTheme.colors
+    val buttonBackground = when {
+        !emphasized -> colors.chip
+        colors.useTonalPrimary -> colors.accentSoft
+        else -> colors.accent
+    }
+    val buttonContent = when {
+        !emphasized -> colors.ink
+        colors.useTonalPrimary -> colors.accent
+        else -> colors.inkOnSolid
+    }
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
-            .background(if (emphasized) colors.ink else colors.chip)
+            .background(buttonBackground)
             .alpha(if (enabled) 1f else 0.45f)
             .border(0.5.dp, colors.line, RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, onClick = onClick)
@@ -671,7 +615,7 @@ private fun PaperActionButton(
     ) {
         Text(
             text = text,
-            color = if (emphasized) colors.inkOnSolid else colors.ink,
+            color = buttonContent,
             fontSize = 12.sp,
             fontWeight = if (emphasized) FontWeight.Medium else FontWeight.Normal,
             maxLines = 1,

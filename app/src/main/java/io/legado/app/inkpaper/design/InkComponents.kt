@@ -2,22 +2,29 @@ package io.legado.app.inkpaper.design
 
 import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
+import android.util.LruCache
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -39,17 +46,24 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,6 +82,11 @@ fun InkPageHeader(
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     val colors = InkTheme.colors
+    val titleFontFamily = if (colors.family == InkThemeFamily.GALLERY) {
+        FontFamily.Default
+    } else {
+        InkTheme.serifFont
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -80,6 +99,7 @@ fun InkPageHeader(
             color = colors.ink,
             fontSize = 28.sp,
             fontWeight = FontWeight.Bold,
+            fontFamily = titleFontFamily,
             letterSpacing = 0.2.sp,
             modifier = Modifier.weight(1f),
         )
@@ -146,40 +166,68 @@ fun InkFilterChip(
     modifier: Modifier = Modifier,
 ) {
     val colors = InkTheme.colors
+    val solidSelected = colors.family == InkThemeFamily.STUDY
     val bgColor by animateColorAsState(
-        targetValue = if (selected) colors.ink else colors.chip,
+        targetValue = if (selected) {
+            if (solidSelected) colors.accent else colors.accentSoft
+        } else {
+            colors.chip
+        },
         label = "chipBg",
     )
     val textColor by animateColorAsState(
-        targetValue = if (selected) colors.inkOnSolid else colors.inkSecondary,
+        targetValue = if (selected) {
+            if (solidSelected) colors.inkOnSolid else colors.accent
+        } else {
+            colors.inkSecondary
+        },
         label = "chipFg",
     )
     Box(
         modifier = modifier
-            .clip(CircleShape)
-            .background(bgColor)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 7.dp),
+            .defaultMinSize(minHeight = 48.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = text,
-            color = textColor,
-            fontSize = 13.sp,
-            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-            maxLines = 1,
-        )
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(bgColor)
+                .padding(horizontal = 14.dp, vertical = 7.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = text,
+                color = textColor,
+                fontSize = 13.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+            )
+        }
     }
 }
 
 private val defaultCoverShades = listOf(
-    Color(0xFFE7E4DD) to Color(0xFF3A3833),
-    Color(0xFF26261F) to Color(0xFFD8D6CF),
-    Color(0xFFD9D6CE) to Color(0xFF4A4842),
-    Color(0xFFEFEDE7) to Color(0xFF55534C),
-    Color(0xFFC9C6BD) to Color(0xFF33312C),
-    Color(0xFF3B3B36) to Color(0xFFE0DED7),
+    Color(0xFF2F4842) to Color(0xFF1F332E),
+    Color(0xFF28384D) to Color(0xFF1B2738),
+    Color(0xFF5A3732) to Color(0xFF3E2420),
+    Color(0xFF474540) to Color(0xFF2F2D29),
+    Color(0xFF3E4A56) to Color(0xFF2B343E),
+    Color(0xFF4E625B) to Color(0xFF35453F),
 )
+
+private val coverTitleColor = Color(0xFFF2EDE4)
+
+private object CoverMemoryCache {
+    private val cache = LruCache<String, ImageBitmap>(80)
+
+    fun get(key: String): ImageBitmap? = cache.get(key)
+
+    fun put(key: String, bitmap: ImageBitmap) {
+        cache.put(key, bitmap)
+    }
+}
 
 @Composable
 fun InkBookCover(
@@ -194,53 +242,94 @@ fun InkBookCover(
     val serifFont = InkTheme.serifFont
     val context = LocalContext.current
     val trimmedUrl = coverUrl?.trim().orEmpty()
+    val cachedBitmap = remember(trimmedUrl) {
+        if (trimmedUrl.isEmpty()) null else CoverMemoryCache.get(trimmedUrl)
+    }
+    var loadedFromNetwork by remember(trimmedUrl) { mutableStateOf(false) }
 
-    val bitmap by produceState<ImageBitmap?>(initialValue = null, trimmedUrl) {
+    val bitmap by produceState<ImageBitmap?>(initialValue = cachedBitmap, trimmedUrl) {
+        if (trimmedUrl.isEmpty()) {
+            value = null
+            return@produceState
+        }
+        val hit = CoverMemoryCache.get(trimmedUrl)
+        if (hit != null) {
+            value = hit
+            return@produceState
+        }
         value = null
-        if (trimmedUrl.isEmpty()) return@produceState
         val target = object : CustomTarget<Bitmap>() {
             override fun onResourceReady(resource: Bitmap, transition: Transition<in Bitmap>?) {
-                value = resource.asImageBitmap()
+                val image = resource.asImageBitmap()
+                CoverMemoryCache.put(trimmedUrl, image)
+                loadedFromNetwork = true
+                value = image
             }
 
             override fun onLoadCleared(placeholder: Drawable?) {
-                value = null
+                if (CoverMemoryCache.get(trimmedUrl) == null) {
+                    value = null
+                }
             }
 
             override fun onLoadFailed(errorDrawable: Drawable?) {
-                value = null
+                if (CoverMemoryCache.get(trimmedUrl) == null) {
+                    value = null
+                }
             }
         }
         val requestManager = runCatching { Glide.with(context) }.getOrNull() ?: return@produceState
         runCatching {
-            requestManager.asBitmap().load(trimmedUrl).into(target)
+            requestManager.asBitmap()
+                .load(trimmedUrl)
+                .override(360, 500)
+                .into(target)
         }
         awaitDispose {
             runCatching { requestManager.clear(target) }
         }
     }
 
+    val loaded = bitmap
+    val coverAlpha by animateFloatAsState(
+        targetValue = if (loaded != null) 1f else 0f,
+        animationSpec = tween(durationMillis = if (loadedFromNetwork) 180 else 0),
+        label = "coverFade",
+    )
+
     val shadeIndex = remember(title) {
         abs(title.hashCode()) % defaultCoverShades.size
     }
-    val (paperShade, inkShade) = defaultCoverShades[shadeIndex]
+    val (shadeTop, shadeBottom) = defaultCoverShades[shadeIndex]
     val shape = RoundedCornerShape(cornerRadius)
+    val spineBrush = remember {
+        Brush.horizontalGradient(
+            listOf(
+                Color.White.copy(alpha = 0.25f),
+                Color.Black.copy(alpha = 0.14f),
+                Color.White.copy(alpha = 0.10f),
+                Color.Transparent,
+            )
+        )
+    }
 
     Box(modifier = modifier) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .shadow(elevation = if (colors.isDark) 2.dp else 4.dp, shape = shape)
                 .clip(shape)
-                .background(paperShade)
+                .background(Brush.verticalGradient(listOf(shadeTop, shadeBottom)))
                 .border(0.5.dp, colors.line, shape),
         ) {
-            val loaded = bitmap
             if (loaded != null) {
                 Image(
                     bitmap = loaded,
                     contentDescription = title,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(coverAlpha),
                 )
             } else {
                 val verticalTitle = remember(title) {
@@ -251,7 +340,7 @@ fun InkBookCover(
                 }
                 Text(
                     text = verticalTitle,
-                    color = inkShade,
+                    color = coverTitleColor,
                     fontFamily = serifFont,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 13.sp,
@@ -263,7 +352,7 @@ fun InkBookCover(
                 if (verticalAuthor.isNotEmpty()) {
                     Text(
                         text = verticalAuthor,
-                        color = inkShade.copy(alpha = 0.55f),
+                        color = coverTitleColor,
                         fontSize = 8.5.sp,
                         lineHeight = 10.sp,
                         modifier = Modifier
@@ -272,6 +361,13 @@ fun InkBookCover(
                     )
                 }
             }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .fillMaxHeight()
+                    .width(7.dp)
+                    .background(spineBrush),
+            )
         }
         if (showDot) {
             Box(
@@ -283,7 +379,7 @@ fun InkBookCover(
                     .background(colors.bg)
                     .padding(1.5.dp)
                     .clip(CircleShape)
-                    .background(colors.ink),
+                    .background(colors.accent),
             )
         }
     }
@@ -297,10 +393,14 @@ fun InkCardGroup(
     val colors = InkTheme.colors
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = colors.surface,
-        border = BorderStroke(0.5.dp, colors.line),
-        shadowElevation = 0.dp,
+        border = if (colors.family == InkThemeFamily.GALLERY) {
+            null
+        } else {
+            BorderStroke(0.5.dp, colors.line.copy(alpha = 0.7f))
+        },
+        shadowElevation = colors.cardElevation,
     ) {
         Column(content = content)
     }
@@ -375,8 +475,9 @@ fun InkSwitch(
     modifier: Modifier = Modifier,
 ) {
     val colors = InkTheme.colors
+    val hapticFeedback = LocalHapticFeedback.current
     val trackColor by animateColorAsState(
-        targetValue = if (checked) colors.ink else colors.chip,
+        targetValue = if (checked) colors.accent else colors.chip,
         label = "switchTrack",
     )
     val thumbOffset by animateDpAsState(
@@ -384,33 +485,38 @@ fun InkSwitch(
         label = "switchThumb",
     )
     val thumbColor = if (checked) colors.inkOnSolid else colors.surface
-    val interactionSource = remember { MutableInteractionSource() }
 
     Box(
         modifier = modifier
-            .width(44.dp)
-            .height(26.dp)
-            .clip(CircleShape)
-            .background(trackColor)
-            .border(
-                width = 0.5.dp,
-                color = if (checked) colors.ink else colors.line,
-                shape = CircleShape,
-            )
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-            ) { onCheckedChange(!checked) },
-        contentAlignment = Alignment.CenterStart,
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .clickable {
+                hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onCheckedChange(!checked)
+            },
+        contentAlignment = Alignment.Center,
     ) {
         Box(
             modifier = Modifier
-                .offset(x = thumbOffset)
-                .size(20.dp)
-                .shadow(1.dp, CircleShape)
+                .width(44.dp)
+                .height(26.dp)
                 .clip(CircleShape)
-                .background(thumbColor),
-        )
+                .background(trackColor)
+                .border(
+                    width = 0.5.dp,
+                    color = if (checked) colors.accent else colors.line,
+                    shape = CircleShape,
+                ),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbOffset)
+                    .size(20.dp)
+                    .shadow(1.dp, CircleShape)
+                    .clip(CircleShape)
+                    .background(thumbColor),
+            )
+        }
     }
 }
 
@@ -422,31 +528,52 @@ fun InkSegmentedControl(
     modifier: Modifier = Modifier,
 ) {
     val colors = InkTheme.colors
-    Row(
+    BoxWithConstraints(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .background(colors.chip)
             .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        options.forEachIndexed { index, label ->
-            val selected = index == selectedIndex
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(if (selected) colors.surface else Color.Transparent)
-                    .clickable { onSelect(index) }
-                    .padding(vertical = 7.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = label,
-                    color = if (selected) colors.ink else colors.inkSecondary,
-                    fontSize = 13.sp,
-                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                    maxLines = 1,
-                )
+        val count = options.size.coerceAtLeast(1)
+        val segmentWidth = maxWidth / count
+        val segmentHeight = 32.dp
+        val offset by animateDpAsState(
+            targetValue = segmentWidth * selectedIndex.coerceIn(0, count - 1),
+            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+            label = "segmentOffset",
+        )
+        Box(
+            modifier = Modifier
+                .offset(x = offset)
+                .width(segmentWidth)
+                .height(segmentHeight)
+                .shadow(1.dp, RoundedCornerShape(7.dp))
+                .clip(RoundedCornerShape(7.dp))
+                .background(colors.surface),
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(segmentHeight),
+        ) {
+            options.forEachIndexed { index, label ->
+                val selected = index == selectedIndex
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(7.dp))
+                        .clickable { onSelect(index) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        color = if (selected) colors.ink else colors.inkSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }

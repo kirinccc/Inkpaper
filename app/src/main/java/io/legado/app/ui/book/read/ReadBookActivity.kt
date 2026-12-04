@@ -105,7 +105,6 @@ import io.legado.app.ui.book.read.config.MoreConfigDialog
 import io.legado.app.ui.book.read.config.ReadAloudDialog
 import io.legado.app.ui.book.read.config.ReaderMenuConfigDialog
 import io.legado.app.ui.book.read.config.ReadStyleDialog
-import io.legado.app.ui.book.read.config.SpeakEngineDialog
 import io.legado.app.ui.book.read.config.TextSelectMenuConfigDialog
 import io.legado.app.ui.book.read.config.TipConfigDialog.Companion.TITLE_COLOR
 import io.legado.app.ui.book.read.config.TipConfigDialog.Companion.TITLE_NUMBER_COLOR
@@ -140,7 +139,6 @@ import io.legado.app.ui.widget.PopupAction
 import io.legado.app.ui.widget.dialog.PhotoDialog
 import io.legado.app.ui.widget.popupActionMenu
 import io.legado.app.utils.ACache
-import io.legado.app.utils.ColorUtils
 import io.legado.app.utils.Debounce
 import io.legado.app.utils.LogUtils
 import io.legado.app.utils.NetworkUtils
@@ -181,22 +179,28 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import androidx.core.net.toUri
+import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.toColorInt
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.graphics.toArgb
 import androidx.lifecycle.Lifecycle
+import io.legado.app.inkpaper.design.InkAppearanceMode
 import io.legado.app.inkpaper.design.InkPaperTheme
 import io.legado.app.inkpaper.design.InkThemeController
-import io.legado.app.inkpaper.design.InkThemePreset
+import io.legado.app.inkpaper.design.resolveInkColors
 import io.legado.app.inkpaper.ui.reader.InkReaderActions
 import io.legado.app.inkpaper.ui.reader.InkReaderOverlay
 import io.legado.app.inkpaper.ui.reader.InkReaderOverlayState
+import io.legado.app.inkpaper.ui.reader.InkSelectionActionState
 import io.legado.app.inkpaper.tts.BreezePackManager
+import io.legado.app.inkpaper.tts.BreezeTtsConfig
 import io.legado.app.utils.postEvent
 import io.legado.app.utils.putPrefBoolean
 import com.script.rhino.runScriptWithContext
 import io.legado.app.model.analyzeRule.AnalyzeUrl.Companion.paramPattern
 import io.legado.app.ui.login.SourceLoginJsExtensions
 import io.legado.app.ui.association.ImportBookSourceDialog
+import java.util.Locale
 
 /**
  * 阅读界面
@@ -601,6 +605,10 @@ class ReadBookActivity : BaseReadBookActivity(),
             }
         }
         onBackPressedDispatcher.addCallback(this) {
+            if (inkOverlayState.value.selectionAction != null) {
+                onMenuActionFinally()
+                return@addCallback
+            }
             if (inkOverlayState.value.hasAnyVisibleLayer) {
                 hideInkOverlay()
                 return@addCallback
@@ -1368,6 +1376,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         when (event.action) {
             MotionEvent.ACTION_DOWN -> {
                 textActionMenu.dismiss()
+                clearInkSelectionActionBar()
                 cursorTouchOffsetX =
                     SelectCursorGeometry.touchOffset(event.x, v.paddingLeft, v.iconWidth)
                 cursorTouchOffsetY =
@@ -1441,6 +1450,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         cursorLeft.invisible()
         cursorRight.invisible()
         textActionMenu.dismiss()
+        clearInkSelectionActionBar()
     }
 
     override fun onLongScreenshotTouchEvent(event: MotionEvent): Boolean {
@@ -1451,14 +1461,19 @@ class ReadBookActivity : BaseReadBookActivity(),
      * 显示文本操作菜单
      */
     override fun showTextActionMenu() {
-        textActionMenu.show(
-            binding.textMenuPosition,
-            binding.root.rootView.height,
-            binding.textMenuPosition.x.toInt(),
-            binding.textMenuPosition.y.toInt(),
-            binding.cursorLeft.y.toInt() + binding.cursorLeft.height,
-            binding.cursorRight.x.toInt(),
-            binding.cursorRight.y.toInt() + binding.cursorRight.height
+        val windowHeight = binding.root.rootView.height
+        val anchorX = binding.textMenuPosition.x
+        val anchorY = binding.textMenuPosition.y.coerceIn(0f, windowHeight.toFloat())
+        val leftCursorBottomY = binding.cursorLeft.y + binding.cursorLeft.height
+        val rightCursorBottomY = binding.cursorRight.y + binding.cursorRight.height
+        inkOverlayState.value = inkOverlayState.value.copy(
+            selectionAction = InkSelectionActionState.NewSelection(
+                text = selectedText,
+                anchorX = anchorX,
+                anchorY = anchorY,
+                leftCursorBottomY = leftCursorBottomY,
+                rightCursorBottomY = rightCursorBottomY,
+            ),
         )
     }
 
@@ -1485,36 +1500,14 @@ class ReadBookActivity : BaseReadBookActivity(),
         binding.textMenuPosition.x = x
         binding.textMenuPosition.y = y
         highlightPopup?.dismiss()
-        highlightPopup = popupActionMenu(this) {
-            item(getString(R.string.highlight_style), ACTION_HIGHLIGHT_STYLE)
-            item(getString(R.string.highlight_note), ACTION_HIGHLIGHT_NOTE)
-            item(getString(R.string.highlight_create_rule), ACTION_HIGHLIGHT_CREATE_RULE)
-            item(getString(android.R.string.copy), ACTION_HIGHLIGHT_COPY)
-            item(getString(R.string.delete), ACTION_HIGHLIGHT_DELETE)
-            danger(ACTION_HIGHLIGHT_DELETE)
-        }.show(binding.textMenuPosition) { action ->
-            when (action) {
-                ACTION_HIGHLIGHT_STYLE -> {
-                    val dialog = HighlightStyleDialog()
-                    highlightStyleDialog = dialog
-                    showDialogFragment(dialog)
-                }
-
-                ACTION_HIGHLIGHT_NOTE -> showDialogFragment(HighlightNoteDialog(highlight))
-                ACTION_HIGHLIGHT_CREATE_RULE -> showDialogFragment(
-                    HighlightRuleEditDialog.create(
-                        pattern = highlight.bookText,
-                        scope = ReadBook.book?.name,
-                        style = highlight.style
-                    )
-                )
-                ACTION_HIGHLIGHT_COPY -> sendToClip(highlight.bookText)
-                ACTION_HIGHLIGHT_DELETE -> {
-                    ReadBook.removeHighlight(highlight)
-                    if (editingHighlight?.time == highlight.time) editingHighlight = null
-                }
-            }
-        }
+        highlightPopup = null
+        inkOverlayState.value = inkOverlayState.value.copy(
+            selectionAction = InkSelectionActionState.ExistingHighlight(
+                highlight = highlight,
+                anchorX = x,
+                anchorY = y,
+            ),
+        )
     }
 
     override fun onHighlightClick(highlight: BookHighlight, x: Float, y: Float) {
@@ -1522,6 +1515,7 @@ class ReadBookActivity : BaseReadBookActivity(),
     }
 
     override fun onHighlightRuleClick(ruleId: Long, x: Float, y: Float) {
+        clearInkSelectionActionBar()
         binding.textMenuPosition.x = x
         binding.textMenuPosition.y = y
         highlightPopup?.dismiss()
@@ -1667,6 +1661,7 @@ class ReadBookActivity : BaseReadBookActivity(),
      */
     override fun onMenuActionFinally() = binding.run {
         textActionMenu.dismiss()
+        clearInkSelectionActionBar()
         readView.cancelSelect()
     }
 
@@ -1885,6 +1880,7 @@ class ReadBookActivity : BaseReadBookActivity(),
      */
     override fun pageChanged() {
         pageChanged = true
+        clearInkSelectionActionBar()
         if (!isScroll) aloudControls.onMovement(100f)
         binding.readView.onPageChange()
         highlightPopup?.dismiss()
@@ -3506,9 +3502,13 @@ class ReadBookActivity : BaseReadBookActivity(),
     private fun syncInkOverlayState(visible: Boolean) {
         val current = inkOverlayState.value
         val curBg = ReadBookConfig.durConfig.curBgStr()
-        val isNightNow = AppConfig.isNightTheme ||
-            curBg.equals("#141413", ignoreCase = true) ||
-            curBg.equals("#000000", ignoreCase = true)
+        val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val parsedBg = runCatching { curBg.toColorInt() }.getOrNull()
+        val isNightNow = if (parsedBg != null) {
+            ColorUtils.calculateLuminance(parsedBg) < 0.25
+        } else {
+            AppConfig.isNightTheme || InkThemeController.isDarkResolved(systemDark)
+        }
         inkOverlayState.value = current.copy(
             visible = visible,
             bookTitle = ReadBook.book?.name.orEmpty(),
@@ -3526,7 +3526,26 @@ class ReadBookActivity : BaseReadBookActivity(),
             showChangeSourceSheet = if (visible) current.showChangeSourceSheet else false,
             showReadAloudSheet = if (visible) current.showReadAloudSheet else false,
             showMoreTypographySheet = if (visible) current.showMoreTypographySheet else false,
+            bookmarkDraft = if (visible) current.bookmarkDraft else null,
+            bookmarkIsExisting = if (visible) current.bookmarkIsExisting else false,
+            selectionAction = null,
+            editingHighlightNote = if (visible) current.editingHighlightNote else null,
         )
+    }
+
+    private fun clearInkSelectionActionBar() {
+        val state = inkOverlayState.value
+        if (state.selectionAction != null) {
+            inkOverlayState.value = state.copy(selectionAction = null)
+        }
+    }
+
+    private fun inkSelectionHighlightStyle(): HighlightStyle {
+        val saved = GSON.fromJsonObject<HighlightStyle>(
+            getPrefString(PreferKey.highlightLastStyle)
+        ).getOrNull()
+        val fill = saved?.fill?.takeIf { it != 0 } ?: 0x33B54935
+        return HighlightStyle(fill = fill, fillShape = HighlightStyle.FillShape.ROUNDED)
     }
 
     private fun showInkOverlay() {
@@ -3553,7 +3572,37 @@ class ReadBookActivity : BaseReadBookActivity(),
         }
 
         override fun onToggleBookmark() {
-            addBookmark()
+            if (paragraphModeActive) binding.paragraphReadView.reportTopItem()
+            val page = if (paragraphModeActive) {
+                ReadBook.curTextChapter?.getPageByReadPos(ReadBook.durChapterPos)
+            } else {
+                binding.readView.curPage.textPage
+            }
+            val book = ReadBook.book
+            if (book == null || page == null || page.lines.isEmpty()) {
+                toastOnUi(R.string.create_bookmark_error)
+                return
+            }
+            lifecycleScope.launch {
+                val pageStart = page.chapterPosition
+                val pageEnd = pageStart + page.charSize
+                val existing = withContext(IO) {
+                    appDb.bookmarkDao.getByBook(book.name, book.author).firstOrNull {
+                        it.chapterIndex == page.chapterIndex && it.chapterPos in pageStart..<pageEnd
+                    }
+                }
+                val draft = existing ?: book.createBookMark().apply {
+                    chapterIndex = page.chapterIndex
+                    chapterPos = pageStart
+                    chapterName = page.title
+                    bookText = page.text.trim()
+                }
+                inkOverlayState.value = inkOverlayState.value.copy(
+                    visible = false,
+                    bookmarkDraft = draft,
+                    bookmarkIsExisting = existing != null,
+                )
+            }
         }
 
         override fun onPrevChapter() {
@@ -3606,6 +3655,15 @@ class ReadBookActivity : BaseReadBookActivity(),
         }
 
         override fun onOpenAloud() {
+            val book = ReadBook.book
+            val hadBookOverride = !book?.getTtsEngine().isNullOrBlank()
+            if (hadBookOverride) {
+                book?.setTtsEngine(null)
+            }
+            if (AppConfig.ttsEngine != BreezeTtsConfig.ENGINE_ID || hadBookOverride) {
+                AppConfig.ttsEngine = BreezeTtsConfig.ENGINE_ID
+                ReadAloud.upReadAloudClass()
+            }
             if (!BaseReadAloudService.isRun) {
                 ReadBook.readAloud()
             }
@@ -3621,10 +3679,6 @@ class ReadBookActivity : BaseReadBookActivity(),
                 onMenuHide()
                 upSystemUiVisibility()
             }
-        }
-
-        override fun onOpenSpeakEngineDialog() {
-            showDialogFragment<SpeakEngineDialog>()
         }
 
         override fun onOpenReaderMenuFromAloud() {
@@ -3643,13 +3697,15 @@ class ReadBookActivity : BaseReadBookActivity(),
 
         override fun onToggleNight() {
             val nextNight = !inkOverlayState.value.isNight
-            if (nextNight) {
-                InkThemeController.selectPreset(InkThemePreset.INK_NIGHT)
-                onBackgroundChanged("#141413", "#C9C7C0", false)
-            } else {
-                InkThemeController.selectPreset(InkThemePreset.PAPER)
-                onBackgroundChanged("#F7F6F3", "#1B1B18", true)
-            }
+            val family = InkThemeController.prefs.value.family
+            InkThemeController.setAppearanceMode(
+                if (nextNight) InkAppearanceMode.DARK else InkAppearanceMode.LIGHT
+            )
+            val targetColors = resolveInkColors(family, nextNight)
+            val bgHex = String.format(Locale.US, "#%06X", 0xFFFFFF and targetColors.bg.toArgb())
+            val textHex = String.format(Locale.US, "#%06X", 0xFFFFFF and targetColors.ink.toArgb())
+            ReadBookConfig.durConfig.tipColor = targetColors.readerMuted.toArgb()
+            onBackgroundChanged(bgHex, textHex, !nextNight)
             inkOverlayState.value = inkOverlayState.value.copy(isNight = nextNight)
         }
 
@@ -3749,6 +3805,8 @@ class ReadBookActivity : BaseReadBookActivity(),
             ReadBookConfig.durConfig.setCurBg(0, bgHex)
             ReadBookConfig.durConfig.setCurTextColor(textHex.toColorInt())
             ReadBookConfig.durConfig.setCurStatusIconDark(darkStatusIcon)
+            val family = InkThemeController.prefs.value.family
+            ReadBookConfig.durConfig.tipColor = resolveInkColors(family, !darkStatusIcon).readerMuted.toArgb()
             ReadBookConfig.upBg(binding.readView.width, binding.readView.height)
             ReadBookConfig.save()
             binding.readView.upBg()
@@ -3785,6 +3843,139 @@ class ReadBookActivity : BaseReadBookActivity(),
             putPrefBoolean("brightnessAuto", auto)
             AppConfig.readBrightness = (value * 255f).toInt().coerceIn(1, 255)
             binding.readMenu.upBrightnessState()
+        }
+
+        override fun onCloseBookmarkSheet() {
+            inkOverlayState.value = inkOverlayState.value.copy(
+                bookmarkDraft = null,
+                bookmarkIsExisting = false,
+            )
+            if (!inkOverlayState.value.hasAnyVisibleLayer) {
+                onMenuHide()
+                upSystemUiVisibility()
+            }
+        }
+
+        override fun onSaveBookmark(bookmark: Bookmark) {
+            lifecycleScope.launch(IO) {
+                appDb.bookmarkDao.insert(bookmark)
+                withContext(Main) {
+                    upBookmarkIndicator()
+                    toastOnUi(R.string.bookmark_added)
+                    onCloseBookmarkSheet()
+                }
+            }
+        }
+
+        override fun onDeleteBookmark(bookmark: Bookmark) {
+            lifecycleScope.launch(IO) {
+                appDb.bookmarkDao.delete(bookmark)
+                withContext(Main) {
+                    upBookmarkIndicator()
+                    toastOnUi(R.string.bookmark_removed)
+                    onCloseBookmarkSheet()
+                }
+            }
+        }
+
+        override fun onSelectionCreateHighlight() {
+            val anchor = inkOverlayState.value.selectionAction as? InkSelectionActionState.NewSelection
+            val style = inkSelectionHighlightStyle()
+            val highlight = binding.readView.curPage.createHighlight(style)
+            if (highlight == null) {
+                toastOnUi(R.string.create_highlight_error)
+                return
+            }
+            ReadBook.addHighlight(highlight)
+            ReadBook.saveLastHighlightStyle(style)
+            binding.readView.cancelSelect()
+            editingHighlight = highlight
+            inkOverlayState.value = inkOverlayState.value.copy(
+                editingHighlightNote = null,
+                selectionAction = InkSelectionActionState.ExistingHighlight(
+                    highlight = highlight,
+                    anchorX = anchor?.anchorX ?: binding.textMenuPosition.x,
+                    anchorY = anchor?.anchorY ?: binding.textMenuPosition.y,
+                ),
+            )
+        }
+
+        override fun onSelectionCreateNote() {
+            val style = inkSelectionHighlightStyle()
+            val highlight = binding.readView.curPage.createHighlight(style)
+            if (highlight == null) {
+                toastOnUi(R.string.create_highlight_error)
+                return
+            }
+            ReadBook.addHighlight(highlight)
+            ReadBook.saveLastHighlightStyle(style)
+            binding.readView.cancelSelect()
+            editingHighlight = highlight
+            inkOverlayState.value = inkOverlayState.value.copy(
+                selectionAction = null,
+                editingHighlightNote = highlight,
+            )
+        }
+
+        override fun onSelectionCopy(text: String) {
+            sendToClip(text)
+            onMenuActionFinally()
+        }
+
+        override fun onSelectionSearch(text: String) {
+            viewModel.searchContentQuery = text
+            openSearchActivity(text)
+            onMenuActionFinally()
+        }
+
+        override fun onSelectionDict(text: String) {
+            showDialogFragment(DictDialog(text))
+            onMenuActionFinally()
+        }
+
+        override fun onHighlightChangeStyle(highlight: BookHighlight, style: HighlightStyle) {
+            ReadBook.updateHighlightStyle(highlight, style)
+            ReadBook.saveLastHighlightStyle(style)
+            val current = inkOverlayState.value.selectionAction
+            if (current is InkSelectionActionState.ExistingHighlight &&
+                current.highlight.time == highlight.time
+            ) {
+                inkOverlayState.value = inkOverlayState.value.copy(
+                    selectionAction = current.copy(highlight = highlight),
+                )
+            }
+        }
+
+        override fun onHighlightOpenNote(highlight: BookHighlight) {
+            editingHighlight = highlight
+            inkOverlayState.value = inkOverlayState.value.copy(
+                selectionAction = null,
+                editingHighlightNote = highlight,
+            )
+        }
+
+        override fun onHighlightDelete(highlight: BookHighlight) {
+            ReadBook.removeHighlight(highlight)
+            if (editingHighlight?.time == highlight.time) editingHighlight = null
+            inkOverlayState.value = inkOverlayState.value.copy(
+                selectionAction = null,
+                editingHighlightNote = null,
+            )
+        }
+
+        override fun onDismissSelectionAction() {
+            clearInkSelectionActionBar()
+        }
+
+        override fun onCloseHighlightNoteSheet() {
+            inkOverlayState.value = inkOverlayState.value.copy(editingHighlightNote = null)
+        }
+
+        override fun onSaveHighlightNote(highlight: BookHighlight, style: HighlightStyle) {
+            ReadBook.updateHighlightStyle(highlight, style)
+            ReadBook.saveLastHighlightStyle(style)
+            ReadBook.updateHighlight(highlight)
+            inkOverlayState.value = inkOverlayState.value.copy(editingHighlightNote = null)
         }
     }
 

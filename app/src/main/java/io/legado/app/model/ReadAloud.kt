@@ -82,7 +82,7 @@ object ReadAloud {
         httpTTS = null
         val ttsEngine = ttsEngine
         if (ttsEngine.isNullOrBlank()) {
-            return TTSReadAloudService::class.java
+            return BreezeReadAloudService::class.java
         }
         if (ttsEngine == BreezeTtsConfig.ENGINE_ID) {
             return BreezeReadAloudService::class.java

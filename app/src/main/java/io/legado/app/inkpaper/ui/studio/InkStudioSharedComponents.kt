@@ -13,6 +13,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -128,14 +130,14 @@ fun InkStudioTaskBannerCard(
                                 .coerceIn(0f, 1f)
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        color = colors.ink,
-                        trackColor = colors.chip,
+                        color = colors.accent,
+                        trackColor = colors.line,
                     )
                 } else {
                     LinearProgressIndicator(
                         modifier = Modifier.fillMaxWidth(),
-                        color = colors.ink,
-                        trackColor = colors.chip,
+                        color = colors.accent,
+                        trackColor = colors.line,
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -148,7 +150,7 @@ fun InkStudioTaskBannerCard(
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(onClick = onCancel) {
-                        Text("取消", color = colors.ink, fontSize = 12.sp)
+                        Text("取消", color = colors.accent, fontSize = 12.sp)
                     }
                 }
             } else {
@@ -162,7 +164,7 @@ fun InkStudioTaskBannerCard(
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(onClick = onDismiss) {
-                        Text("关闭", color = colors.ink, fontSize = 12.sp)
+                        Text("关闭", color = colors.accent, fontSize = 12.sp)
                     }
                 }
             }
@@ -248,8 +250,8 @@ fun InkStudioBookPushActionGrid(
                 enabled = !taskRunning,
                 shape = shape,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.ink,
-                    contentColor = colors.inkOnSolid,
+                    containerColor = if (colors.useTonalPrimary) colors.accentSoft else colors.accent,
+                    contentColor = if (colors.useTonalPrimary) colors.accent else colors.inkOnSolid,
                 ),
                 contentPadding = buttonPadding,
                 modifier = Modifier.weight(1f),
@@ -337,6 +339,18 @@ fun InkStudioConnectionCard(
                     label = { Text("PC Studio 地址") },
                     placeholder = { Text("http://192.168.x.x:8081") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = colors.accent,
+                        unfocusedBorderColor = colors.line,
+                        focusedLabelColor = colors.accent,
+                        unfocusedLabelColor = colors.inkSecondary,
+                        cursorColor = colors.accent,
+                        focusedTextColor = colors.ink,
+                        unfocusedTextColor = colors.ink,
+                        focusedContainerColor = if (colors.useTonalPrimary) colors.accentSoft else colors.surface,
+                        unfocusedContainerColor = if (colors.useTonalPrimary) colors.accentSoft else colors.surface,
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -345,29 +359,48 @@ fun InkStudioConnectionCard(
                     label = { Text("访问令牌（可选）") },
                     placeholder = { Text("X-Studio-Token") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
                     visualTransformation = PasswordVisualTransformation(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = colors.accent,
+                        unfocusedBorderColor = colors.line,
+                        focusedLabelColor = colors.accent,
+                        unfocusedLabelColor = colors.inkSecondary,
+                        cursorColor = colors.accent,
+                        focusedTextColor = colors.ink,
+                        unfocusedTextColor = colors.ink,
+                        focusedContainerColor = if (colors.useTonalPrimary) colors.accentSoft else colors.surface,
+                        unfocusedContainerColor = if (colors.useTonalPrimary) colors.accentSoft else colors.surface,
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Button(
                     onClick = onTestConnection,
                     enabled = !isTestingHealth,
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.ink,
-                        contentColor = colors.inkOnSolid,
+                        containerColor = if (colors.useTonalPrimary) colors.accentSoft else colors.accent,
+                        contentColor = if (colors.useTonalPrimary) colors.accent else colors.inkOnSolid,
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(if (isTestingHealth) "测试中…" else "测试连接")
                 }
                 if (healthText.isNotBlank()) {
-                    Text(
-                        text = healthText,
-                        color = colors.inkSecondary,
-                        fontSize = 11.5.sp,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.chip,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = healthText,
+                            color = colors.inkSecondary,
+                            fontSize = 11.5.sp,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
                 }
             }
         }
@@ -430,7 +463,7 @@ fun InkStudioLocalCacheCard(
                 }
                 if (cachedBooks.isNotEmpty()) {
                     TextButton(onClick = onRequestClearAll) {
-                        Text("清空全部", color = colors.inkSecondary, fontSize = 12.sp)
+                        Text("清空全部", color = colors.accent, fontSize = 12.sp)
                     }
                 }
             }
@@ -447,7 +480,7 @@ fun InkStudioLocalCacheCard(
                         showDivider = index < cachedBooks.lastIndex,
                         trailing = {
                             TextButton(onClick = { onDeleteBookCache(row) }) {
-                                Text("清理", color = colors.ink, fontSize = 12.sp)
+                                Text("清理", color = colors.accent, fontSize = 12.sp)
                             }
                         },
                     )

@@ -55,6 +55,7 @@ internal const val MAX_UNDERLINE_DISTANCE = 30f
 private const val UNDERLINE_CONFIG_VERSION = 1
 internal const val DEFAULT_TITLE_SIZE_DELTA = 6
 private const val TITLE_TYPOGRAPHY_VERSION = 1
+private const val LAYOUT_TYPOGRAPHY_VERSION = 1
 
 internal fun underlineConfigReferencesChanged(
     previous: List<ReadBookConfig.Config>,
@@ -153,6 +154,31 @@ internal fun normalizeTitleTypographyConfigs(configs: List<ReadBookConfig.Config
 }
 
 /**
+ * 旧配置的边距、行距、段距与页眉页脚线默认值偏紧，迁移为更有呼吸感的排版参数。
+ * 用户已定制的字号与字体保持不变。
+ */
+internal fun normalizeLayoutTypographyConfigs(configs: List<ReadBookConfig.Config>) {
+    configs.forEach { config ->
+        if (config.layoutTypographyVersion < LAYOUT_TYPOGRAPHY_VERSION) {
+            config.headerPaddingLeft = 28
+            config.headerPaddingRight = 28
+            config.headerPaddingTop = 14
+            config.headerPaddingBottom = 8
+            config.paddingTop = 16
+            config.paddingBottom = 14
+            config.paddingLeft = 24
+            config.paddingRight = 24
+            config.showHeaderLine = false
+            config.showFooterLine = false
+            config.lineSpacingExtra = 8
+            config.paragraphSpacing = 10
+            config.tipColor = 0xFF8C867A.toInt()
+            config.layoutTypographyVersion = LAYOUT_TYPOGRAPHY_VERSION
+        }
+    }
+}
+
+/**
  * 阅读界面配置
  */
 @Suppress("ConstPropertyName")
@@ -185,6 +211,15 @@ object ReadBookConfig {
             return false
         }
         normalizeTitleTypographyConfigs(configs)
+        return true
+    }
+
+    private fun normalizeLayoutTypographyConfig(): Boolean {
+        val configs = configSources()
+        if (configs.none { it.layoutTypographyVersion < LAYOUT_TYPOGRAPHY_VERSION }) {
+            return false
+        }
+        normalizeLayoutTypographyConfigs(configs)
         return true
     }
 
@@ -287,7 +322,8 @@ object ReadBookConfig {
             configList.addAll(it)
         }
         val titleMigrated = normalizeTitleTypographyConfig()
-        if (titleMigrated || (previous.isNotEmpty() && previous != configList)) {
+        val layoutMigrated = normalizeLayoutTypographyConfig()
+        if (layoutMigrated || titleMigrated || (previous.isNotEmpty() && previous != configList)) {
             ResourceThemeGeneration.changed()
         }
     }
@@ -309,7 +345,8 @@ object ReadBookConfig {
         }
         shareConfig = c ?: configList.getOrNull(5) ?: Config()
         val titleMigrated = normalizeTitleTypographyConfig()
-        if (titleMigrated || (previous != null && previous != shareConfig)) {
+        val layoutMigrated = normalizeLayoutTypographyConfig()
+        if (layoutMigrated || titleMigrated || (previous != null && previous != shareConfig)) {
             ResourceThemeGeneration.changed()
         }
         if (normalizeUnderline) normalizeUnderlineConfig()
@@ -810,6 +847,7 @@ object ReadBookConfig {
             exportConfig.titleMode = shareConfig.titleMode
             exportConfig.titleSize = shareConfig.titleSize
             exportConfig.titleTypographyVersion = shareConfig.titleTypographyVersion
+            exportConfig.layoutTypographyVersion = shareConfig.layoutTypographyVersion
             exportConfig.titleColor = shareConfig.titleColor
             exportConfig.splitChapterTitle = shareConfig.splitChapterTitle
             exportConfig.titleNumberSize = shareConfig.titleNumberSize
@@ -969,12 +1007,13 @@ object ReadBookConfig {
         var textBold: Int = 0,//是否粗体字 0:正常, 1:粗体, 2:细体
         var textSize: Int = 20,//文字大小
         var letterSpacing: Float = 0.1f,//字间距
-        var lineSpacingExtra: Int = 12,//行间距
+        var lineSpacingExtra: Int = 8,//行间距
         var titleLineSpacingExtra: Int = 0,//章节名行距相对字体行高的偏移，单位0.1
-        var paragraphSpacing: Int = 2,//段距
+        var paragraphSpacing: Int = 10,//段距
         var titleMode: Int = 0,//标题位置 0:居左 1:居中 2:隐藏 3:居右
         var titleSize: Int = DEFAULT_TITLE_SIZE_DELTA,
         var titleTypographyVersion: Int = 0,
+        var layoutTypographyVersion: Int = 0,
         var titleColor: Int = 0,
         var splitChapterTitle: Boolean = false,
         var titleNumberSize: Int = 0,
@@ -995,21 +1034,21 @@ object ReadBookConfig {
         var reviewIconSvg: String = "",
         var reviewIconSvgTemplates: List<ReviewIconSvgTemplate> = emptyList(),
         var reviewIconScale: Int = 100,
-        var paddingBottom: Int = 6,
-        var paddingLeft: Int = 16,
-        var paddingRight: Int = 16,
-        var paddingTop: Int = 6,
+        var paddingBottom: Int = 14,
+        var paddingLeft: Int = 24,
+        var paddingRight: Int = 24,
+        var paddingTop: Int = 16,
         var paddingTopBottomLinked: Boolean = false,
-        var headerPaddingBottom: Int = 0,
-        var headerPaddingLeft: Int = 16,
-        var headerPaddingRight: Int = 16,
-        var headerPaddingTop: Int = 0,
+        var headerPaddingBottom: Int = 8,
+        var headerPaddingLeft: Int = 28,
+        var headerPaddingRight: Int = 28,
+        var headerPaddingTop: Int = 14,
         var footerPaddingBottom: Int = 6,
         var footerPaddingLeft: Int = 16,
         var footerPaddingRight: Int = 16,
         var footerPaddingTop: Int = 6,
         var showHeaderLine: Boolean = false,
-        var showFooterLine: Boolean = true,
+        var showFooterLine: Boolean = false,
         var tipHeaderLeft: Int = ReadTipConfig.time,
         var tipHeaderMiddle: Int = ReadTipConfig.none,
         var tipHeaderRight: Int = ReadTipConfig.battery,
@@ -1023,7 +1062,7 @@ object ReadBookConfig {
         var tipFooterMiddleTemplate: String? = null,
         var tipFooterRightTemplate: String? = null,
         var tipTextSize: Int = 12,
-        var tipColor: Int = 0,
+        var tipColor: Int = 0xFF8C867A.toInt(),
         var tipDividerColor: Int = -1,
         var headerMode: Int = 0,
         var footerMode: Int = 0
@@ -1316,6 +1355,7 @@ object ReadBookConfig {
             "titleMode" to titleMode,
             "titleSize" to titleSize,
             "titleTypographyVersion" to titleTypographyVersion,
+            "layoutTypographyVersion" to layoutTypographyVersion,
             "titleColor" to titleColor,
             "splitChapterTitle" to splitChapterTitle,
             "titleNumberSize" to titleNumberSize,

@@ -3,15 +3,20 @@ package io.legado.app.inkpaper.ui.me
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -27,6 +32,7 @@ import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Source
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
@@ -39,20 +45,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.legado.app.data.appDb
 import io.legado.app.help.book.isNotShelf
+import io.legado.app.inkpaper.design.InkAppearanceMode
 import io.legado.app.inkpaper.design.InkCardGroup
 import io.legado.app.inkpaper.design.InkListRow
 import io.legado.app.inkpaper.design.InkPageHeader
-import io.legado.app.inkpaper.design.InkSwitch
+import io.legado.app.inkpaper.design.InkSegmentedControl
 import io.legado.app.inkpaper.design.InkTheme
 import io.legado.app.inkpaper.design.InkThemeController
-import io.legado.app.inkpaper.design.InkThemePreset
-import io.legado.app.inkpaper.design.toColors
+import io.legado.app.inkpaper.design.InkThemeFamily
+import io.legado.app.inkpaper.design.resolveInkColors
 import io.legado.app.inkpaper.ui.settings.InkLocalImportSheet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -70,6 +80,7 @@ fun InkMeScreen(
     modifier: Modifier = Modifier,
 ) {
     val colors = InkTheme.colors
+    val hapticFeedback = LocalHapticFeedback.current
     val uiPrefs by InkThemeController.prefs.collectAsStateWithLifecycle()
 
     val shelfBooks by appDb.bookDao.flowAll().collectAsStateWithLifecycle(initialValue = emptyList())
@@ -92,7 +103,12 @@ fun InkMeScreen(
         InkPageHeader(title = "我的")
 
         LazyColumn(
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp),
+            contentPadding = PaddingValues(
+                start = 20.dp,
+                end = 20.dp,
+                bottom = 100.dp + WindowInsets.navigationBars.asPaddingValues()
+                    .calculateBottomPadding(),
+            ),
             verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
@@ -135,14 +151,33 @@ fun InkMeScreen(
 
             item {
                 InkCardGroup {
-                    InkListRow(
-                        title = "跟随系统深色",
-                        trailing = {
-                            InkSwitch(
-                                checked = uiPrefs.followSystem,
-                                onCheckedChange = InkThemeController::setFollowSystem,
-                            )
-                        },
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                    ) {
+                        Text(
+                            text = "外观模式",
+                            color = colors.ink,
+                            fontSize = 14.5.sp,
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        InkSegmentedControl(
+                            options = InkAppearanceMode.entries.map { it.label },
+                            selectedIndex = InkAppearanceMode.entries
+                                .indexOf(uiPrefs.appearanceMode)
+                                .coerceAtLeast(0),
+                            onSelect = { index ->
+                                hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                InkThemeController.setAppearanceMode(InkAppearanceMode.entries[index])
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = colors.line,
+                        modifier = Modifier.padding(horizontal = 16.dp),
                     )
                     Column(
                         modifier = Modifier
@@ -150,7 +185,7 @@ fun InkMeScreen(
                             .padding(horizontal = 16.dp, vertical = 14.dp),
                     ) {
                         Text(
-                            text = "纸墨主题预设",
+                            text = "纸墨主题风格",
                             color = colors.ink,
                             fontSize = 14.5.sp,
                         )
@@ -159,35 +194,68 @@ fun InkMeScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            InkThemePreset.entries.forEach { preset ->
-                                val presetColors = preset.toColors()
-                                val selected = !uiPrefs.followSystem && uiPrefs.selectedPreset == preset
+                            InkThemeFamily.entries.forEach { family ->
+                                val isDarkPreview =
+                                    InkThemeController.isDarkResolved(isSystemInDarkTheme())
+                                val previewColors = resolveInkColors(family, isDarkPreview)
+                                val selected = uiPrefs.family == family
                                 Column(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(if (selected) colors.ink else colors.chip)
-                                        .clickable { InkThemeController.selectPreset(preset) }
-                                        .padding(vertical = 10.dp),
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (selected) colors.accentSoft else colors.chip)
+                                        .border(
+                                            width = if (selected) 1.5.dp else 0.5.dp,
+                                            color = if (selected) colors.accent else colors.line,
+                                            shape = RoundedCornerShape(12.dp),
+                                        )
+                                        .clickable {
+                                            hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            InkThemeController.setThemeFamily(family)
+                                        }
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .padding(horizontal = 8.dp, vertical = 12.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .size(22.dp)
+                                            .size(24.dp)
                                             .clip(CircleShape)
-                                            .background(presetColors.bg)
+                                            .background(previewColors.bg)
                                             .border(
                                                 width = 1.dp,
-                                                color = if (selected) colors.inkOnSolid else colors.line,
+                                                color = previewColors.line,
                                                 shape = CircleShape,
                                             ),
+                                        contentAlignment = Alignment.BottomEnd,
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(9.dp)
+                                                .clip(CircleShape)
+                                                .background(previewColors.accent)
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = previewColors.surface,
+                                                    shape = CircleShape,
+                                                ),
+                                        )
+                                    }
+                                    Text(
+                                        text = family.label,
+                                        color = if (selected) colors.accent else colors.ink,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        textAlign = TextAlign.Center,
                                     )
                                     Text(
-                                        text = preset.label,
-                                        color = if (selected) colors.inkOnSolid else colors.inkSecondary,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                                        text = family.subtitle,
+                                        color = colors.inkSecondary,
+                                        fontSize = 10.sp,
+                                        lineHeight = 13.sp,
+                                        maxLines = 2,
+                                        textAlign = TextAlign.Center,
                                     )
                                 }
                             }
