@@ -39,7 +39,6 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -51,9 +50,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import io.legado.app.data.appDb
-import io.legado.app.help.book.isNotShelf
+import androidx.lifecycle.viewmodel.compose.viewModel
 import io.legado.app.inkpaper.design.InkAppearanceMode
 import io.legado.app.inkpaper.design.InkCardGroup
 import io.legado.app.inkpaper.design.InkListRow
@@ -64,9 +63,6 @@ import io.legado.app.inkpaper.design.InkThemeController
 import io.legado.app.inkpaper.design.InkThemeFamily
 import io.legado.app.inkpaper.design.resolveInkColors
 import io.legado.app.inkpaper.ui.settings.InkLocalImportSheet
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.util.Locale
 
 @Composable
 fun InkMeScreen(
@@ -78,19 +74,19 @@ fun InkMeScreen(
     onOpenAllBookmarks: () -> Unit,
     onOpenAdvancedTools: () -> Unit,
     modifier: Modifier = Modifier,
+    viewModel: InkMeViewModel = viewModel(),
 ) {
     val colors = InkTheme.colors
     val hapticFeedback = LocalHapticFeedback.current
     val uiPrefs by InkThemeController.prefs.collectAsStateWithLifecycle()
 
-    val shelfBooks by appDb.bookDao.flowAll().collectAsStateWithLifecycle(initialValue = emptyList())
-    val enabledSources by appDb.bookSourceDao.flowEnabled().collectAsStateWithLifecycle(initialValue = emptyList())
-    val totalReadHours by produceState(initialValue = "0") {
-        val ms = withContext(Dispatchers.IO) {
-            runCatching { appDb.readRecordDao.all.sumOf { it.readTime } }.getOrDefault(0L)
-        }
-        val hours = ms / 3_600_000.0
-        value = if (hours >= 10) hours.toInt().toString() else String.format(Locale.getDefault(), "%.1f", hours)
+    val shelfBookCount by viewModel.shelfBookCount.collectAsStateWithLifecycle()
+    val enabledSourceCount by viewModel.enabledSourceCount.collectAsStateWithLifecycle()
+    val totalReadHours by viewModel.totalReadHours.collectAsStateWithLifecycle()
+
+    LifecycleResumeEffect(Unit) {
+        viewModel.refreshReadTime()
+        onPauseOrDispose {}
     }
 
     var showLocalImportSheet by remember { mutableStateOf(false) }
@@ -131,7 +127,7 @@ fun InkMeScreen(
                             modifier = Modifier.height(32.dp),
                         )
                         StatCell(
-                            value = shelfBooks.count { !it.isNotShelf }.toString(),
+                            value = shelfBookCount?.toString() ?: "—",
                             label = "书架藏书",
                             modifier = Modifier.weight(1f),
                         )
@@ -141,7 +137,7 @@ fun InkMeScreen(
                             modifier = Modifier.height(32.dp),
                         )
                         StatCell(
-                            value = enabledSources.size.toString(),
+                            value = enabledSourceCount?.toString() ?: "—",
                             label = "启用书源",
                             modifier = Modifier.weight(1f),
                         )

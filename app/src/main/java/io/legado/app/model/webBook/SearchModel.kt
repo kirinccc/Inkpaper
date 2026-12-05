@@ -42,7 +42,7 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
     private var searchPage = 1
     private var searchKey: String = ""
     private var bookSourceParts = emptyList<BookSourcePart>()
-    private var searchBooks = arrayListOf<SearchBook>()
+    @Volatile private var searchBooks: List<SearchBook> = emptyList()
     private val pageOwner = SearchPageOwner()
     private var workingState = MutableStateFlow(true)
     private val activeProgress = AtomicReference<SearchProgressReporter?>()
@@ -65,12 +65,7 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                 if (mSearchId != 0L) {
                     close()
                 }
-                searchBooks.clear()
-                bookSourceParts = callBack.getSearchScope().getBookSourceParts()
-                if (bookSourceParts.isEmpty()) {
-                    callBack.onSearchCancel(NoStackTraceException("启用书源为空"))
-                    return
-                }
+                searchBooks = emptyList()
                 mSearchId = searchId
                 searchPage = 1
                 initSearchPool()
@@ -83,14 +78,20 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
 
     private fun startSearch() {
         val precision = appCtx.getPrefBoolean(PreferKey.precisionSearch)
-        var hasMore = false
-        val sourceParts = bookSourceParts
         val key = searchKey
         val page = searchPage
-        val sourceScoreMap = SourceHealthManager.loadScoreSnapshot(sourceParts)
-        val progress = SearchProgressReporter(sourceParts.size, callBack::onSearchProgress)
-        activeProgress.getAndSet(progress)?.cancel()
         val job = scope.launch(searchPool!!, start = CoroutineStart.LAZY) {
+            val sourceParts = callBack.getSearchScope().getBookSourceParts()
+            bookSourceParts = sourceParts
+            if (sourceParts.isEmpty()) {
+                pageOwner.complete(currentCoroutineContext()[Job]) {}
+                callBack.onSearchCancel(NoStackTraceException("启用书源为空"))
+                return@launch
+            }
+            val sourceScoreMap = SourceHealthManager.loadScoreSnapshot(sourceParts)
+            var hasMore = false
+            val progress = SearchProgressReporter(sourceParts.size, callBack::onSearchProgress)
+            activeProgress.getAndSet(progress)?.cancel()
             flow {
                 for (bs in sourceParts) {
                     val source = bs.getBookSource()
@@ -127,9 +128,9 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                 }
                 hasMore = hasMore || items.isNotEmpty()
                 appDb.searchBookDao.insert(*items.toTypedArray())
-                mergeItems(items, precision, key, sourceScoreMap)
+                val snapshot = mergeItems(items, precision, key, sourceScoreMap)
                 currentCoroutineContext().ensureActive()
-                callBack.onSearchSuccess(searchBooks)
+                callBack.onSearchSuccess(snapshot)
             }.onCompletion { error ->
                 val context = currentCoroutineContext()
                 pageOwner.complete(context[Job]) {
@@ -157,64 +158,65 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
         precision: Boolean,
         key: String,
         sourceScoreMap: Map<String, Double>,
-    ) {
-        if (newDataS.isNotEmpty()) {
-            val scoreOf: (String) -> Double = { origin -> sourceScoreMap[origin] ?: 0.0 }
-            val copyData = ArrayList(searchBooks)
-            val equalData = arrayListOf<SearchBook>()
-            val containsData = arrayListOf<SearchBook>()
-            val tagsData = arrayListOf<SearchBook>()
-            val otherData = arrayListOf<SearchBook>()
-            copyData.forEach {
-                currentCoroutineContext().ensureActive()
-                if (it.name == key || it.author == key) {
-                    equalData.add(it)
-                } else if (it.kind?.contains(key) == true) {
-                    tagsData.add(it)
-                } else if (it.name.contains(key) || it.author.contains(key)) {
-                    containsData.add(it)
-                } else {
-                    otherData.add(it)
-                }
-            }
-            newDataS.forEach { nBook ->
-                currentCoroutineContext().ensureActive()
-                val targetList = when {
-                    nBook.name == key || nBook.author == key -> equalData
-                    nBook.kind?.contains(key) == true -> tagsData
-                    nBook.name.contains(key) || nBook.author.contains(key) -> containsData
-                    !precision -> otherData
-                    else -> null
-                }
-                if (targetList != null) {
-                    var merged = false
-                    for (i in targetList.indices) {
-                        currentCoroutineContext().ensureActive()
-                        val pBook = targetList[i]
-                        if (pBook.name == nBook.name && pBook.author == nBook.author) {
-                            targetList[i] = SourceHealthManager.mergeSearchCandidate(pBook, nBook, scoreOf)
-                            merged = true
-                            break
-                        }
-                    }
-                    if (!merged) {
-                        targetList.add(nBook)
-                    }
-                }
-            }
+    ): List<SearchBook> {
+        if (newDataS.isEmpty()) return searchBooks
+        val scoreOf: (String) -> Double = { origin -> sourceScoreMap[origin] ?: 0.0 }
+        val copyData = ArrayList(searchBooks)
+        val equalData = arrayListOf<SearchBook>()
+        val containsData = arrayListOf<SearchBook>()
+        val tagsData = arrayListOf<SearchBook>()
+        val otherData = arrayListOf<SearchBook>()
+        copyData.forEach {
             currentCoroutineContext().ensureActive()
-            val comparator = compareByDescending<SearchBook> { (sourceScoreMap[it.origin] ?: 0.0) > -5000.0 }
-                .thenByDescending { it.origins.size }
-                .thenByDescending { sourceScoreMap[it.origin] ?: 0.0 }
-            equalData.sortWith(comparator)
-            equalData.addAll(tagsData.sortedWith(comparator))
-            equalData.addAll(containsData.sortedWith(comparator))
-            if (!precision) {
-                equalData.addAll(otherData.sortedWith(comparator))
+            if (it.name == key || it.author == key) {
+                equalData.add(it)
+            } else if (it.kind?.contains(key) == true) {
+                tagsData.add(it)
+            } else if (it.name.contains(key) || it.author.contains(key)) {
+                containsData.add(it)
+            } else {
+                otherData.add(it)
             }
-            currentCoroutineContext().ensureActive()
-            searchBooks = equalData
         }
+        newDataS.forEach { nBook ->
+            currentCoroutineContext().ensureActive()
+            val targetList = when {
+                nBook.name == key || nBook.author == key -> equalData
+                nBook.kind?.contains(key) == true -> tagsData
+                nBook.name.contains(key) || nBook.author.contains(key) -> containsData
+                !precision -> otherData
+                else -> null
+            }
+            if (targetList != null) {
+                var merged = false
+                for (i in targetList.indices) {
+                    currentCoroutineContext().ensureActive()
+                    val pBook = targetList[i]
+                    if (pBook.name == nBook.name && pBook.author == nBook.author) {
+                        targetList[i] = SourceHealthManager.mergeSearchCandidate(pBook, nBook, scoreOf)
+                        merged = true
+                        break
+                    }
+                }
+                if (!merged) {
+                    targetList.add(nBook)
+                }
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        val comparator = compareByDescending<SearchBook> { (sourceScoreMap[it.origin] ?: 0.0) > -5000.0 }
+            .thenByDescending { it.origins.size }
+            .thenByDescending { sourceScoreMap[it.origin] ?: 0.0 }
+        equalData.sortWith(comparator)
+        equalData.addAll(tagsData.sortedWith(comparator))
+        equalData.addAll(containsData.sortedWith(comparator))
+        if (!precision) {
+            equalData.addAll(otherData.sortedWith(comparator))
+        }
+        currentCoroutineContext().ensureActive()
+        val snapshot: List<SearchBook> = equalData.toList()
+        searchBooks = snapshot
+        return snapshot
     }
 
     fun pause() {

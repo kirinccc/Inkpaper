@@ -502,13 +502,14 @@ fun InkStudioChapterPickerDialog(
                                         .combinedClickable(
                                             onClick = { toggleChapter(chapter.index) },
                                             onLongClick = {
-                                                if (rangeAnchorIndex == null) {
+                                                val anchor = rangeAnchorIndex
+                                                if (anchor == null) {
                                                     rangeAnchorIndex = chapter.index
                                                 } else {
                                                     selectedIndices = selectedIndices +
                                                         selectChapterRangeByIndex(
                                                             chapters = selectableRefs,
-                                                            anchorStartIndex = rangeAnchorIndex!!,
+                                                            anchorStartIndex = anchor,
                                                             anchorEndIndex = chapter.index,
                                                             skipHandled = skipHandled,
                                                             badges = badges,

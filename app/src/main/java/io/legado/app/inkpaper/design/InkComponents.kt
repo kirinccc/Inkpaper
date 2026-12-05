@@ -73,7 +73,6 @@ import androidx.compose.ui.unit.sp
 import com.bumptech.glide.Glide
 import com.bumptech.glide.request.target.CustomTarget
 import com.bumptech.glide.request.transition.Transition
-import kotlin.math.abs
 
 @Composable
 fun InkPageHeader(
@@ -220,7 +219,12 @@ private val defaultCoverShades = listOf(
 private val coverTitleColor = Color(0xFFF2EDE4)
 
 private object CoverMemoryCache {
-    private val cache = LruCache<String, ImageBitmap>(80)
+    private const val MAX_BYTES = 16 * 1024 * 1024
+
+    private val cache = object : LruCache<String, ImageBitmap>(MAX_BYTES) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            (value.width * value.height * 4).coerceAtLeast(1)
+    }
 
     fun get(key: String): ImageBitmap? = cache.get(key)
 
@@ -228,6 +232,9 @@ private object CoverMemoryCache {
         cache.put(key, bitmap)
     }
 }
+
+internal fun coverShadeIndex(title: String, shadeCount: Int): Int =
+    (title.hashCode() and 0x7fffffff) % shadeCount
 
 @Composable
 fun InkBookCover(
@@ -248,6 +255,8 @@ fun InkBookCover(
     var loadedFromNetwork by remember(trimmedUrl) { mutableStateOf(false) }
 
     val bitmap by produceState<ImageBitmap?>(initialValue = cachedBitmap, trimmedUrl) {
+        var disposed = false
+        var usingCopiedBitmap = false
         if (trimmedUrl.isEmpty()) {
             value = null
             return@produceState
@@ -260,20 +269,35 @@ fun InkBookCover(
         value = null
         val target = object : CustomTarget<Bitmap>() {
             override fun onResourceReady(resource: Bitmap, transition: Transition<in Bitmap>?) {
-                val image = resource.asImageBitmap()
-                CoverMemoryCache.put(trimmedUrl, image)
-                loadedFromNetwork = true
-                value = image
+                if (disposed) return
+                // 拷贝一份脱离 Glide BitmapPool 生命周期的不可变软件位图再缓存，
+                // 避免 clear(target) 后池化 Bitmap 被回收复用导致崩溃或串图。
+                val safeCopy = runCatching {
+                    resource.copy(Bitmap.Config.ARGB_8888, false)
+                }.getOrNull()
+                if (safeCopy != null) {
+                    val image = safeCopy.asImageBitmap()
+                    CoverMemoryCache.put(trimmedUrl, image)
+                    usingCopiedBitmap = true
+                    loadedFromNetwork = true
+                    value = image
+                } else {
+                    // 极端低内存下拷贝失败：仅作当次临时渲染，不写入内存缓存。
+                    usingCopiedBitmap = false
+                    loadedFromNetwork = true
+                    value = resource.asImageBitmap()
+                }
             }
 
             override fun onLoadCleared(placeholder: Drawable?) {
-                if (CoverMemoryCache.get(trimmedUrl) == null) {
+                // 独立副本不随 Glide 的 clear(target) 失效，不能误清。
+                if (!usingCopiedBitmap && !disposed) {
                     value = null
                 }
             }
 
             override fun onLoadFailed(errorDrawable: Drawable?) {
-                if (CoverMemoryCache.get(trimmedUrl) == null) {
+                if (CoverMemoryCache.get(trimmedUrl) == null && !disposed) {
                     value = null
                 }
             }
@@ -286,6 +310,7 @@ fun InkBookCover(
                 .into(target)
         }
         awaitDispose {
+            disposed = true
             runCatching { requestManager.clear(target) }
         }
     }
@@ -298,7 +323,7 @@ fun InkBookCover(
     )
 
     val shadeIndex = remember(title) {
-        abs(title.hashCode()) % defaultCoverShades.size
+        coverShadeIndex(title, defaultCoverShades.size)
     }
     val (shadeTop, shadeBottom) = defaultCoverShades[shadeIndex]
     val shape = RoundedCornerShape(cornerRadius)

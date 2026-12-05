@@ -1,7 +1,9 @@
 package io.legado.app.inkpaper.navigation
 
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -53,6 +55,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavOptionsBuilder
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -106,6 +109,26 @@ private val mainTabRoutes = setOf(
     InkRoute.ME,
 )
 
+private const val NAV_THROTTLE_WINDOW_MS = 350L
+
+/**
+ * Drops repeated navigation to the same route within [NAV_THROTTLE_WINDOW_MS],
+ * preventing rapid taps from pushing duplicate destinations.
+ */
+private class InkNavThrottle {
+    private var lastRoute: String? = null
+    private var lastTimeMs: Long = 0L
+
+    fun shouldNavigate(route: String, nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
+        if (route == lastRoute && nowMs - lastTimeMs < NAV_THROTTLE_WINDOW_MS) {
+            return false
+        }
+        lastRoute = route
+        lastTimeMs = nowMs
+        return true
+    }
+}
+
 private data class InkTabItem(
     val route: String,
     val label: String,
@@ -138,6 +161,32 @@ fun InkAppRoot(
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
+    val appContext = LocalContext.current
+    val navThrottle = remember { InkNavThrottle() }
+
+    fun navigateThrottled(route: String, configure: NavOptionsBuilder.() -> Unit = {}) {
+        if (!navThrottle.shouldNavigate(route)) return
+        navController.navigate(route) {
+            launchSingleTop = true
+            configure()
+        }
+    }
+
+    fun openBookDetail(bookUrl: String) {
+        if (bookUrl.isBlank()) {
+            appContext.toastOnUi("书籍链接无效")
+            return
+        }
+        navigateThrottled(InkRoute.bookDetail(bookUrl))
+    }
+
+    fun openExplore(sourceUrl: String) {
+        if (sourceUrl.isBlank()) {
+            appContext.toastOnUi("书源链接无效")
+            return
+        }
+        navigateThrottled(InkRoute.explore(sourceUrl))
+    }
 
     Box(
         modifier = Modifier
@@ -153,16 +202,18 @@ fun InkAppRoot(
                 if (isTabSwitch) {
                     fadeIn(tween(180))
                 } else {
-                    slideInHorizontally(tween(240)) { it / 10 } + fadeIn(tween(200))
+                    slideInHorizontally(tween(280, easing = FastOutSlowInEasing)) { it } +
+                        fadeIn(tween(180))
                 }
             },
             exitTransition = {
                 val isTabSwitch = initialState.destination.route in mainTabRoutes &&
                     targetState.destination.route in mainTabRoutes
                 if (isTabSwitch) {
-                    fadeOut(tween(140))
+                    fadeOut(tween(180))
                 } else {
-                    fadeOut(tween(160))
+                    slideOutHorizontally(tween(280, easing = FastOutSlowInEasing)) { -it / 4 } +
+                        fadeOut(tween(280), targetAlpha = 0.88f)
                 }
             },
             popEnterTransition = {
@@ -171,16 +222,17 @@ fun InkAppRoot(
                 if (isTabSwitch) {
                     fadeIn(tween(180))
                 } else {
-                    fadeIn(tween(200))
+                    slideInHorizontally(tween(280, easing = FastOutSlowInEasing)) { -it / 4 } +
+                        fadeIn(tween(280), initialAlpha = 0.88f)
                 }
             },
             popExitTransition = {
                 val isTabSwitch = initialState.destination.route in mainTabRoutes &&
                     targetState.destination.route in mainTabRoutes
                 if (isTabSwitch) {
-                    fadeOut(tween(140))
+                    fadeOut(tween(180))
                 } else {
-                    slideOutHorizontally(tween(200)) { it / 10 } + fadeOut(tween(160))
+                    slideOutHorizontally(tween(280, easing = FastOutSlowInEasing)) { it }
                 }
             },
             modifier = Modifier.fillMaxSize(),
@@ -198,22 +250,22 @@ fun InkAppRoot(
                     }
                 }
                 InkBookshelfScreen(
-                    onOpenSearch = { navController.navigate(InkRoute.search()) },
+                    onOpenSearch = { navigateThrottled(InkRoute.search()) },
                     onOpenDetail = { book ->
                         InkNavCache.putBook(book)
-                        navController.navigate(InkRoute.bookDetail(book.bookUrl))
+                        openBookDetail(book.bookUrl)
                     },
-                    onOpenBookSources = { navController.navigate(InkRoute.BOOK_SOURCES) },
-                    onOpenBackup = { navController.navigate(InkRoute.BACKUP) },
+                    onOpenBookSources = { navigateThrottled(InkRoute.BOOK_SOURCES) },
+                    onOpenBackup = { navigateThrottled(InkRoute.BACKUP) },
                 )
             }
             composable(InkRoute.DISCOVER) {
                 InkDiscoverScreen(
-                    onOpenSearch = { navController.navigate(InkRoute.search()) },
+                    onOpenSearch = { navigateThrottled(InkRoute.search()) },
                     onOpenExplore = { sourceUrl ->
-                        navController.navigate(InkRoute.explore(sourceUrl))
+                        openExplore(sourceUrl)
                     },
-                    onOpenBookSources = { navController.navigate(InkRoute.BOOK_SOURCES) },
+                    onOpenBookSources = { navigateThrottled(InkRoute.BOOK_SOURCES) },
                 )
             }
             composable(InkRoute.AUDIO_STUDIO) {
@@ -221,13 +273,13 @@ fun InkAppRoot(
             }
             composable(InkRoute.ME) {
                 InkMeScreen(
-                    onOpenReadHabits = { navController.navigate(InkRoute.READ_HABITS) },
-                    onOpenBookSources = { navController.navigate(InkRoute.BOOK_SOURCES) },
-                    onOpenReplaceRules = { navController.navigate(InkRoute.REPLACE_RULES) },
-                    onOpenBackup = { navController.navigate(InkRoute.BACKUP) },
-                    onOpenReadRecords = { navController.navigate(InkRoute.READ_RECORDS) },
-                    onOpenAllBookmarks = { navController.navigate(InkRoute.ALL_BOOKMARKS) },
-                    onOpenAdvancedTools = { navController.navigate(InkRoute.ADVANCED_TOOLS) },
+                    onOpenReadHabits = { navigateThrottled(InkRoute.READ_HABITS) },
+                    onOpenBookSources = { navigateThrottled(InkRoute.BOOK_SOURCES) },
+                    onOpenReplaceRules = { navigateThrottled(InkRoute.REPLACE_RULES) },
+                    onOpenBackup = { navigateThrottled(InkRoute.BACKUP) },
+                    onOpenReadRecords = { navigateThrottled(InkRoute.READ_RECORDS) },
+                    onOpenAllBookmarks = { navigateThrottled(InkRoute.ALL_BOOKMARKS) },
+                    onOpenAdvancedTools = { navigateThrottled(InkRoute.ADVANCED_TOOLS) },
                 )
             }
             composable(
@@ -245,13 +297,13 @@ fun InkAppRoot(
                     onBack = { navController.popBackStack() },
                     onSelectResult = { searchBook ->
                         InkNavCache.putSearchBook(searchBook)
-                        navController.navigate(InkRoute.bookDetail(searchBook.bookUrl))
+                        openBookDetail(searchBook.bookUrl)
                     },
                     initialQuery = initialQuery,
-                    onOpenBookSources = { navController.navigate(InkRoute.BOOK_SOURCES) },
+                    onOpenBookSources = { navigateThrottled(InkRoute.BOOK_SOURCES) },
                     onBookAddedByUrl = { book ->
                         InkNavCache.putBook(book)
-                        navController.navigate(InkRoute.bookDetail(book.bookUrl))
+                        openBookDetail(book.bookUrl)
                     },
                 )
             }
@@ -265,7 +317,7 @@ fun InkAppRoot(
                     bookKey = bookUrl,
                     onBack = { navController.popBackStack() },
                     onSearchAuthor = { author ->
-                        navController.navigate(InkRoute.search(author))
+                        navigateThrottled(InkRoute.search(author))
                     },
                 )
             }
@@ -280,7 +332,7 @@ fun InkAppRoot(
                     onBack = { navController.popBackStack() },
                     onSelectBook = { searchBook ->
                         InkNavCache.putSearchBook(searchBook)
-                        navController.navigate(InkRoute.bookDetail(searchBook.bookUrl))
+                        openBookDetail(searchBook.bookUrl)
                     },
                 )
             }
@@ -309,14 +361,16 @@ fun InkAppRoot(
 
         AnimatedVisibility(
             visible = currentRoute in mainTabRoutes,
-            enter = slideInVertically(tween(240)) { it } + fadeIn(tween(180)),
-            exit = slideOutVertically(tween(200)) { it } + fadeOut(tween(150)),
+            enter = slideInVertically(tween(240, easing = FastOutSlowInEasing)) { it } +
+                fadeIn(tween(200)),
+            exit = slideOutVertically(tween(180, easing = FastOutSlowInEasing)) { it } +
+                fadeOut(tween(150)),
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
             InkFloatingDock(
                 currentRoute = currentRoute,
                 onSelectTab = { route ->
-                    navController.navigate(route) {
+                    navigateThrottled(route) {
                         popUpTo(navController.graph.findStartDestination().id) {
                             saveState = true
                         }

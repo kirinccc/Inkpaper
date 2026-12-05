@@ -9,10 +9,12 @@ import io.legado.app.help.AppWebDav
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.storage.Backup
 import io.legado.app.help.storage.Restore
+import io.legado.app.inkpaper.util.inkExceptionHandler
 import io.legado.app.utils.getPrefBoolean
 import io.legado.app.utils.getPrefString
 import io.legado.app.utils.putPrefBoolean
 import io.legado.app.utils.putPrefString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -39,6 +41,10 @@ class InkBackupViewModel : ViewModel() {
 
     private val _uiState = MutableStateFlow(InkBackupUiState())
     val uiState: StateFlow<InkBackupUiState> = _uiState.asStateFlow()
+
+    private val backupExceptionHandler = inkExceptionHandler("InkBackup") { err ->
+        _uiState.update { it.copy(isBusy = false, statusMessage = err.localizedMessage ?: "操作失败") }
+    }
 
     fun updateUrl(value: String) = _uiState.update { it.copy(webDavUrl = value) }
     fun updateAccount(value: String) = _uiState.update { it.copy(account = value) }
@@ -74,21 +80,29 @@ class InkBackupViewModel : ViewModel() {
 
     fun saveAndTestWebDav() {
         persistWebDavConfig()
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + backupExceptionHandler) {
             _uiState.update { it.copy(isBusy = true, statusMessage = null) }
-            AppWebDav.upConfig()
-            val msg = if (AppWebDav.isOk) {
-                "WebDAV 连接成功"
-            } else {
-                "WebDAV 未连接，请核对服务器地址、账号与应用密码"
+            try {
+                AppWebDav.upConfig()
+                val msg = if (AppWebDav.isOk) {
+                    "WebDAV 连接成功"
+                } else {
+                    "WebDAV 未连接，请核对服务器地址、账号与应用密码"
+                }
+                _uiState.update { it.copy(isBusy = false, statusMessage = msg) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(isBusy = false, statusMessage = e.localizedMessage ?: "操作失败")
+                }
             }
-            _uiState.update { it.copy(isBusy = false, statusMessage = msg) }
         }
     }
 
     fun backupToWebDavNow(context: Context) {
         persistWebDavConfig()
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + backupExceptionHandler) {
             _uiState.update { it.copy(isBusy = true, statusMessage = "正在备份并上传...") }
             runCatching {
                 AppWebDav.upConfig()
@@ -106,7 +120,7 @@ class InkBackupViewModel : ViewModel() {
 
     fun fetchRemoteBackups() {
         persistWebDavConfig()
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + backupExceptionHandler) {
             _uiState.update { it.copy(isBusy = true, statusMessage = "正在拉取云端备份列表...") }
             runCatching {
                 AppWebDav.upConfig()
@@ -130,7 +144,7 @@ class InkBackupViewModel : ViewModel() {
     }
 
     fun restoreFromWebDav(name: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + backupExceptionHandler) {
             _uiState.update { it.copy(isBusy = true, showRestoreSheet = false, statusMessage = "正在恢复 $name...") }
             runCatching {
                 AppWebDav.restoreWebDav(name)
@@ -145,7 +159,7 @@ class InkBackupViewModel : ViewModel() {
     }
 
     fun backupToLocalDir(context: Context, treeUri: Uri) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + backupExceptionHandler) {
             _uiState.update { it.copy(isBusy = true, statusMessage = "正在导出本地备份...") }
             runCatching {
                 Backup.backupLocked(context, treeUri.toString(), uploadWebDav = false)
@@ -160,7 +174,7 @@ class InkBackupViewModel : ViewModel() {
     }
 
     fun restoreFromLocalUri(context: Context, uri: Uri) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + backupExceptionHandler) {
             _uiState.update { it.copy(isBusy = true, statusMessage = "正在从本地文件恢复...") }
             runCatching {
                 Restore.restore(context, uri)

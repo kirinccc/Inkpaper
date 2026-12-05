@@ -71,7 +71,7 @@ fun InkAllBookmarksScreen(
     var query by remember { mutableStateOf("") }
     var highlightRefreshKey by remember { mutableIntStateOf(0) }
 
-    val bookmarks by appDb.bookmarkDao.flowAll()
+    val bookmarks by remember { appDb.bookmarkDao.flowAll() }
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val highlights by produceState(initialValue = emptyList<BookHighlight>(), highlightRefreshKey) {
         value = withContext(Dispatchers.IO) {
@@ -177,7 +177,7 @@ fun InkAllBookmarksScreen(
                         .fillMaxSize()
                         .navigationBarsPadding(),
                 ) {
-                    items(filteredBookmarks, key = { it.time }) { bookmark ->
+                    items(filteredBookmarks.distinctBy { it.time }, key = { it.time }) { bookmark ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -289,7 +289,7 @@ fun InkAllBookmarksScreen(
                         .fillMaxSize()
                         .navigationBarsPadding(),
                 ) {
-                    items(filteredHighlights, key = { it.time }) { highlight ->
+                    items(filteredHighlights.distinctBy { it.time }, key = { it.time }) { highlight ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()

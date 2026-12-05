@@ -230,14 +230,16 @@ object BreezePackManager {
                     if (toc.isEmpty()) {
                         return@withContext Result.failure(IOException("本地书籍目录为空"))
                     }
-                    appDb.bookChapterDao.delByBook(book.bookUrl)
-                    appDb.bookChapterDao.insert(*toc.toTypedArray())
-                    appDb.bookDao.update(
-                        book.copy(
-                            totalChapterNum = toc.size,
-                            latestChapterTitle = toc.lastOrNull()?.title ?: book.latestChapterTitle,
-                        ),
-                    )
+                    appDb.runInTransaction {
+                        appDb.bookChapterDao.delByBook(book.bookUrl)
+                        appDb.bookChapterDao.insert(*toc.toTypedArray())
+                        appDb.bookDao.update(
+                            book.copy(
+                                totalChapterNum = toc.size,
+                                latestChapterTitle = toc.lastOrNull()?.title ?: book.latestChapterTitle,
+                            ),
+                        )
+                    }
                     Result.success(toc)
                 } else {
                     val source = appDb.bookSourceDao.getBookSource(book.origin)
@@ -260,9 +262,11 @@ object BreezePackManager {
                     workingBook.totalChapterNum = toc.size
                     workingBook.latestChapterTitle =
                         toc.lastOrNull()?.title ?: workingBook.latestChapterTitle
-                    appDb.bookChapterDao.delByBook(workingBook.bookUrl)
-                    appDb.bookChapterDao.insert(*toc.toTypedArray())
-                    appDb.bookDao.update(workingBook)
+                    appDb.runInTransaction {
+                        appDb.bookChapterDao.delByBook(workingBook.bookUrl)
+                        appDb.bookChapterDao.insert(*toc.toTypedArray())
+                        appDb.bookDao.update(workingBook)
+                    }
                     Result.success(toc)
                 }
             } catch (e: CancellationException) {

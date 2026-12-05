@@ -14,6 +14,7 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
@@ -63,6 +64,12 @@ inline fun <reified A : Activity> Context.startActivity(configIntent: Intent.() 
     startActivity(intent)
 }
 
+tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 fun Context.startActivityForBook(
     book: Book,
     configIntent: Intent.() -> Unit = {},
@@ -74,10 +81,25 @@ fun Context.startActivityForBook(
         else -> ReadBookActivity::class.java
     }
     val intent = Intent(this, cls)
-    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val hostActivity = findActivity()
+    if (hostActivity == null) {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
     intent.putExtra("bookUrl", book.bookUrl)
     intent.apply(configIntent)
-    startActivity(intent)
+    (hostActivity ?: this).startActivity(intent)
+    if (hostActivity != null) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            hostActivity.overrideActivityTransition(
+                Activity.OVERRIDE_TRANSITION_OPEN,
+                android.R.anim.fade_in,
+                android.R.anim.fade_out,
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            hostActivity.overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+        }
+    }
 }
 
 

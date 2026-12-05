@@ -2,6 +2,7 @@ package io.legado.app.inkpaper.design
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.edit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -58,6 +59,15 @@ enum class BookshelfLayoutMode(val key: String, val label: String) {
     }
 }
 
+private fun syncAppCompatNightMode(mode: InkAppearanceMode) {
+    val nightMode = when (mode) {
+        InkAppearanceMode.SYSTEM -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        InkAppearanceMode.LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
+        InkAppearanceMode.DARK -> AppCompatDelegate.MODE_NIGHT_YES
+    }
+    AppCompatDelegate.setDefaultNightMode(nightMode)
+}
+
 data class InkUiPrefs(
     val family: InkThemeFamily = InkThemeFamily.STUDY,
     val appearanceMode: InkAppearanceMode = InkAppearanceMode.SYSTEM,
@@ -89,6 +99,10 @@ internal class InkThemePrefsStore(private val sp: SharedPreferences) {
 
     private val _prefs = MutableStateFlow(loadPrefs())
     val prefs: StateFlow<InkUiPrefs> = _prefs.asStateFlow()
+
+    init {
+        syncAppCompatNightMode(_prefs.value.appearanceMode)
+    }
 
     @Suppress("DEPRECATION")
     private fun loadPrefs(): InkUiPrefs {
@@ -157,6 +171,7 @@ internal class InkThemePrefsStore(private val sp: SharedPreferences) {
             sp.edit { putString(InkThemeController.KEY_APPEARANCE_MODE, mode.key) }
             current.copy(appearanceMode = mode)
         }
+        syncAppCompatNightMode(mode)
     }
 
     fun setBookshelfLayoutMode(mode: BookshelfLayoutMode) {

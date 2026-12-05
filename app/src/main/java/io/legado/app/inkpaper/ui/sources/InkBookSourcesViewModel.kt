@@ -19,6 +19,7 @@ import io.legado.app.help.http.okHttpClient
 import io.legado.app.help.http.text
 import io.legado.app.help.source.SourceHelp
 import io.legado.app.inkpaper.source.InkRuleSubSync
+import io.legado.app.inkpaper.util.inkExceptionHandler
 import io.legado.app.model.CheckSource
 import io.legado.app.model.Debug
 import io.legado.app.ui.association.BookSourceImportJson
@@ -26,6 +27,7 @@ import io.legado.app.ui.association.parseBookSourceJson
 import io.legado.app.utils.eventObservable
 import io.legado.app.utils.isAbsUrl
 import io.legado.app.utils.splitNotBlank
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -54,8 +56,18 @@ class InkBookSourcesViewModel : ViewModel() {
     private val _isSyncingSub = MutableStateFlow(false)
     val isSyncingSub: StateFlow<Boolean> = _isSyncingSub.asStateFlow()
 
+    private val _isBusy = MutableStateFlow(false)
+    val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+
+    private val sourcesExceptionHandler = inkExceptionHandler("InkBookSources") { error ->
+        _isBusy.value = false
+        _isSyncingSub.value = false
+        _isImporting.value = false
+        _statusMessage.value = error.localizedMessage ?: "书源操作失败"
+    }
 
     private val _isCheckingSources = MutableStateFlow(Debug.isChecking)
     val isCheckingSources: StateFlow<Boolean> = _isCheckingSources.asStateFlow()
@@ -143,19 +155,19 @@ class InkBookSourcesViewModel : ViewModel() {
     }
 
     fun toggleEnabled(part: BookSourcePart) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + sourcesExceptionHandler) {
             appDb.bookSourceDao.enable(part.bookSourceUrl, !part.enabled)
         }
     }
 
     fun toggleExplore(part: BookSourcePart) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + sourcesExceptionHandler) {
             appDb.bookSourceDao.enableExplore(part.bookSourceUrl, !part.enabledExplore)
         }
     }
 
     fun pinToTop(part: BookSourcePart) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + sourcesExceptionHandler) {
             val source = appDb.bookSourceDao.getBookSource(part.bookSourceUrl) ?: return@launch
             val minOrder = appDb.bookSourceDao.minOrder
             appDb.bookSourceDao.update(source.copy(customOrder = minOrder - 1))
@@ -164,7 +176,7 @@ class InkBookSourcesViewModel : ViewModel() {
     }
 
     fun deleteSource(part: BookSourcePart) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + sourcesExceptionHandler) {
             SourceHelp.deleteBookSource(part.bookSourceUrl)
             _statusMessage.value = "已删除「${part.bookSourceName}」"
         }
@@ -173,7 +185,7 @@ class InkBookSourcesViewModel : ViewModel() {
     fun setAllFilteredEnabled(enabled: Boolean) {
         val current = filteredSources.value
         if (current.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + sourcesExceptionHandler) {
             appDb.bookSourceDao.enable(enabled, current)
             _statusMessage.value = if (enabled) {
                 "已启用当前 ${current.size} 个书源"
@@ -203,7 +215,7 @@ class InkBookSourcesViewModel : ViewModel() {
         }
         activeCheckSessionId = sessionId
         _isCheckingSources.value = true
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + sourcesExceptionHandler) {
             runCatching {
                 CheckSource.start(context, targets, sessionId)
             }.onSuccess {
@@ -225,30 +237,60 @@ class InkBookSourcesViewModel : ViewModel() {
     }
 
     fun disableFailedSources() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val failed = allSources.value.filter {
-                it.enabled && it.checkStatus == BookSourceCheckState.FAILED
+        viewModelScope.launch(Dispatchers.IO + sourcesExceptionHandler) {
+            _isBusy.value = true
+            try {
+                runCatching {
+                    val failed = allSources.value.filter {
+                        it.enabled && it.checkStatus == BookSourceCheckState.FAILED
+                    }
+                    if (failed.isEmpty()) {
+                        _statusMessage.value = "暂无已启用的失效书源（请先执行书源校验）"
+                    } else {
+                        appDb.bookSourceDao.enable(false, failed)
+                        _statusMessage.value = "已禁用 ${failed.size} 个校验失效的书源"
+                    }
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    _statusMessage.value = "禁用失效书源失败：${error.localizedMessage ?: "未知错误"}"
+                }
+            } finally {
+                _isBusy.value = false
             }
-            if (failed.isEmpty()) {
-                _statusMessage.value = "暂无已启用的失效书源（请先执行书源校验）"
-                return@launch
-            }
-            appDb.bookSourceDao.enable(false, failed)
-            _statusMessage.value = "已禁用 ${failed.size} 个校验失效的书源"
         }
     }
 
     fun syncBuiltinSources() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val count = DefaultData.importDefaultBookSources(overwriteExisting = true)
-            _statusMessage.value = "已同步内置精选书源（$count 个）"
+        viewModelScope.launch(Dispatchers.IO + sourcesExceptionHandler) {
+            _isBusy.value = true
+            try {
+                runCatching {
+                    val count = DefaultData.importDefaultBookSources(overwriteExisting = true)
+                    _statusMessage.value = "已同步内置精选书源（$count 个）"
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    _statusMessage.value = "同步内置书源失败：${error.localizedMessage ?: "未知错误"}"
+                }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun resetToBuiltinSources() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val count = DefaultData.resetToDefaultBookSources()
-            _statusMessage.value = "已重置为内置精选书源（$count 个，已清理旧源）"
+        viewModelScope.launch(Dispatchers.IO + sourcesExceptionHandler) {
+            _isBusy.value = true
+            try {
+                runCatching {
+                    val count = DefaultData.resetToDefaultBookSources()
+                    _statusMessage.value = "已重置为内置精选书源（$count 个，已清理旧源）"
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    _statusMessage.value = "重置内置书源失败：${error.localizedMessage ?: "未知错误"}"
+                }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
@@ -258,23 +300,33 @@ class InkBookSourcesViewModel : ViewModel() {
             _statusMessage.value = "订阅地址必须以 http:// 或 https:// 开头"
             return
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            val existing = appDb.ruleSubDao.findByUrl(cleanUrl)
-            val sub = existing ?: RuleSub(
-                name = name.trim().ifBlank { cleanUrl.substringAfter("://").substringBefore("/") },
-                url = cleanUrl,
-                type = 0,
-                customOrder = appDb.ruleSubDao.maxOrder + 1,
-                autoUpdate = true,
-                silentUpdate = true,
-                update = 0L,
-            ).also { appDb.ruleSubDao.insert(it) }
-            syncSubscriptionInternal(sub)
+        viewModelScope.launch(Dispatchers.IO + sourcesExceptionHandler) {
+            _isBusy.value = true
+            try {
+                runCatching {
+                    val existing = appDb.ruleSubDao.findByUrl(cleanUrl)
+                    val sub = existing ?: RuleSub(
+                        name = name.trim().ifBlank { cleanUrl.substringAfter("://").substringBefore("/") },
+                        url = cleanUrl,
+                        type = 0,
+                        customOrder = appDb.ruleSubDao.maxOrder + 1,
+                        autoUpdate = true,
+                        silentUpdate = true,
+                        update = 0L,
+                    ).also { appDb.ruleSubDao.insert(it) }
+                    syncSubscriptionInternal(sub)
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    _statusMessage.value = "添加订阅失败：${error.localizedMessage ?: "未知错误"}"
+                }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun syncSubscription(sub: RuleSub) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + sourcesExceptionHandler) {
             syncSubscriptionInternal(sub)
         }
     }
@@ -298,16 +350,26 @@ class InkBookSourcesViewModel : ViewModel() {
     }
 
     fun deleteSubscription(sub: RuleSub) {
-        viewModelScope.launch(Dispatchers.IO) {
-            appDb.ruleSubDao.delete(sub)
-            _statusMessage.value = "已删除订阅「${sub.name}」"
+        viewModelScope.launch(Dispatchers.IO + sourcesExceptionHandler) {
+            _isBusy.value = true
+            try {
+                runCatching {
+                    appDb.ruleSubDao.delete(sub)
+                    _statusMessage.value = "已删除订阅「${sub.name}」"
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    _statusMessage.value = "删除订阅失败：${error.localizedMessage ?: "未知错误"}"
+                }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun importFromTextOrUrl(rawInput: String) {
         val input = rawInput.trim()
         if (input.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + sourcesExceptionHandler) {
             _isImporting.value = true
             _statusMessage.value = null
             runCatching {

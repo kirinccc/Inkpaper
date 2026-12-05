@@ -1,8 +1,11 @@
 package io.legado.app.ui.book.read
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Looper
@@ -292,6 +295,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         }
     }
     private var menu: Menu? = null
+    private var lastNightUiMode: Int = Configuration.UI_MODE_NIGHT_UNDEFINED
     private val inkOverlayState = mutableStateOf(InkReaderOverlayState())
     override fun isInkOverlayVisible(): Boolean = inkOverlayState.value.hasAnyVisibleLayer
     private var backupJob: Job? = null
@@ -505,6 +509,17 @@ class ReadBookActivity : BaseReadBookActivity(),
     override fun onCreate(savedInstanceState: Bundle?) {
         editingHighlight = savedInstanceState?.getParcelable(STATE_EDITING_HIGHLIGHT)
         super.onCreate(savedInstanceState)
+
+        val bgStr = ReadBookConfig.durConfig.curBgStr()
+        val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        lastNightUiMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val bgColor = runCatching { Color.parseColor(bgStr) }.getOrNull()
+            ?: resolveInkColors(
+                InkThemeController.prefs.value.family,
+                InkThemeController.isDarkResolved(systemDark),
+            ).bg.toArgb()
+        window.setBackgroundDrawable(ColorDrawable(bgColor))
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -676,6 +691,21 @@ class ReadBookActivity : BaseReadBookActivity(),
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        val nightUiMode = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val nightModeChanged = nightUiMode != lastNightUiMode
+        lastNightUiMode = nightUiMode
+        if (nightModeChanged &&
+            InkThemeController.prefs.value.appearanceMode == InkAppearanceMode.SYSTEM
+        ) {
+            val systemDark = nightUiMode == Configuration.UI_MODE_NIGHT_YES
+            AppConfig.isNightTheme = systemDark
+            val colors = resolveInkColors(InkThemeController.prefs.value.family, systemDark)
+            val bgHex = String.format(Locale.US, "#%06X", 0xFFFFFF and colors.bg.toArgb())
+            val textHex = String.format(Locale.US, "#%06X", 0xFFFFFF and colors.ink.toArgb())
+            inkReaderActions.onBackgroundChanged(bgHex, textHex, !systemDark)
+            window.setBackgroundDrawable(ColorDrawable(colors.bg.toArgb()))
+            syncInkOverlayState(inkOverlayState.value.visible)
+        }
         upSystemUiVisibility()
         binding.readView.upStatusBar()
         upBookmarkIndicator()
@@ -3242,14 +3272,14 @@ class ReadBookActivity : BaseReadBookActivity(),
     }
 
     override fun finish() {
-        val book = ReadBook.book ?: return super.finish()
+        val book = ReadBook.book ?: return finishWithTransition()
         if (ReadBook.inBookshelf) {
             callBackBookEnd()
-            return super.finish()
+            return finishWithTransition()
         }
         if (!AppConfig.showAddToShelfAlert) {
             callBackBookEnd()
-            viewModel.removeFromBookshelf { super.finish() }
+            viewModel.removeFromBookshelf { finishWithTransition() }
         } else {
             alert(title = getString(R.string.add_to_bookshelf)) {
                 setMessage(getString(R.string.check_add_bookshelf, book.name))
@@ -3262,9 +3292,23 @@ class ReadBookActivity : BaseReadBookActivity(),
                 }
                 noButton {
                     callBackBookEnd()
-                    viewModel.removeFromBookshelf { super.finish() }
+                    viewModel.removeFromBookshelf { finishWithTransition() }
                 }
             }
+        }
+    }
+
+    private fun finishWithTransition() {
+        super.finish()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(
+                Activity.OVERRIDE_TRANSITION_CLOSE,
+                android.R.anim.fade_in,
+                android.R.anim.fade_out,
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
         }
     }
 
@@ -3507,7 +3551,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         val isNightNow = if (parsedBg != null) {
             ColorUtils.calculateLuminance(parsedBg) < 0.25
         } else {
-            AppConfig.isNightTheme || InkThemeController.isDarkResolved(systemDark)
+            InkThemeController.isDarkResolved(systemDark)
         }
         inkOverlayState.value = current.copy(
             visible = visible,
@@ -3701,10 +3745,14 @@ class ReadBookActivity : BaseReadBookActivity(),
             InkThemeController.setAppearanceMode(
                 if (nextNight) InkAppearanceMode.DARK else InkAppearanceMode.LIGHT
             )
+            AppConfig.isNightTheme = nextNight
             val targetColors = resolveInkColors(family, nextNight)
             val bgHex = String.format(Locale.US, "#%06X", 0xFFFFFF and targetColors.bg.toArgb())
             val textHex = String.format(Locale.US, "#%06X", 0xFFFFFF and targetColors.ink.toArgb())
+            ReadBookConfig.durConfig.setCurBg(0, bgHex)
+            ReadBookConfig.durConfig.setCurTextColor(textHex.toColorInt())
             ReadBookConfig.durConfig.tipColor = targetColors.readerMuted.toArgb()
+            window.setBackgroundDrawable(ColorDrawable(targetColors.bg.toArgb()))
             onBackgroundChanged(bgHex, textHex, !nextNight)
             inkOverlayState.value = inkOverlayState.value.copy(isNight = nextNight)
         }

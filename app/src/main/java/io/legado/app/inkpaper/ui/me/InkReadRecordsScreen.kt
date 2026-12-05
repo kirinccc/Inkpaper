@@ -163,7 +163,10 @@ fun InkReadRecordsScreen(
                     Spacer(modifier = Modifier.height(10.dp))
                 }
 
-                items(sortedRecords, key = { "${it.bookName}_${it.author}" }) { record ->
+                items(
+                    sortedRecords.distinctBy { it.bookName to it.author },
+                    key = { "${it.bookName}\u0000${it.author}" },
+                ) { record ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

@@ -19,8 +19,6 @@ import io.legado.app.utils.createFileIfNotExist
 import io.legado.app.utils.createFolderReplace
 import io.legado.app.utils.externalCache
 import io.legado.app.utils.getFile
-import io.legado.app.utils.longToastOnUiLegacy
-import io.legado.app.utils.stackTraceStr
 import io.legado.app.utils.writeText
 import splitties.init.appCtx
 import java.io.PrintWriter
@@ -76,13 +74,11 @@ class CrashHandler(val context: Context) : Thread.UncaughtExceptionHandler {
     private fun handleException(ex: Throwable?) {
         if (ex == null) return
         LocalConfig.appCrash = true
-        //保存日志文件
-        saveCrashInfo2File(ex)
+        //保存日志文件, 保存失败不应阻断崩溃流程
+        runCatching { saveCrashInfo2File(ex) }
         if ((ex is OutOfMemoryError || ex.cause is OutOfMemoryError) && AppConfig.recordHeapDump) {
-            doHeapDump()
+            runCatching { doHeapDump() }
         }
-        context.longToastOnUiLegacy(ex.stackTraceStr)
-        Thread.sleep(3000)
     }
 
     companion object {

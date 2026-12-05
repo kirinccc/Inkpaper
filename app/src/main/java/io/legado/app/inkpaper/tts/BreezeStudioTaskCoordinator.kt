@@ -2,6 +2,7 @@ package io.legado.app.inkpaper.tts
 
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
+import io.legado.app.inkpaper.util.inkExceptionHandler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -44,7 +45,9 @@ data class StudioTaskUiState(
  */
 object BreezeStudioTaskCoordinator {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + inkExceptionHandler("BreezeStudioTask"),
+    )
     private val _state = MutableStateFlow(StudioTaskUiState())
     val state: StateFlow<StudioTaskUiState> = _state.asStateFlow()
     private val activeJob = AtomicReference<Job?>(null)

@@ -15,6 +15,7 @@ import io.legado.app.utils.getPrefBoolean
 import io.legado.app.utils.putPrefBoolean
 import io.legado.app.utils.splitNotBlank
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -25,6 +26,18 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import splitties.init.appCtx
+import java.util.concurrent.atomic.AtomicLong
+
+internal fun orderUniqueSearchBooks(
+    searchBooks: List<SearchBook>,
+    query: String,
+): Pair<List<SearchBook>, Boolean> {
+    val (strong, weak) = searchBooks.distinctBy { it.bookUrl }.partition {
+        InkSearchQueryHelper.isStrongSearchMatch(it.name, it.author, query)
+    }
+    val ordered: List<SearchBook> = strong + weak
+    return ordered to strong.isNotEmpty()
+}
 
 data class InkSearchUiState(
     val query: String = "",
@@ -50,6 +63,9 @@ class InkSearchViewModel : ViewModel() {
 
     private val _uiState = MutableStateFlow(InkSearchUiState())
     val uiState: StateFlow<InkSearchUiState> = _uiState.asStateFlow()
+
+    private var searchLaunchJob: Job? = null
+    private val searchSeq = AtomicLong(0L)
 
     val history: StateFlow<List<SearchKeyword>> = appDb.searchKeywordDao.flowByUsage()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -99,17 +115,11 @@ class InkSearchViewModel : ViewModel() {
 
             override fun onSearchSuccess(searchBooks: List<SearchBook>) {
                 val currentQuery = _uiState.value.query
-                val (strong, weak) = searchBooks.partition {
-                    InkSearchQueryHelper.isStrongSearchMatch(it.name, it.author, currentQuery)
-                }
-                val ordered = ArrayList<SearchBook>(strong.size + weak.size).apply {
-                    addAll(strong)
-                    addAll(weak)
-                }
+                val (ordered, hasStrong) = orderUniqueSearchBooks(searchBooks, currentQuery)
                 _uiState.update {
                     it.copy(
                         results = ordered,
-                        hasStrongMatch = strong.isNotEmpty(),
+                        hasStrongMatch = hasStrong,
                     )
                 }
             }
@@ -170,7 +180,10 @@ class InkSearchViewModel : ViewModel() {
                 fallbackHints = emptyList(),
             )
         }
-        viewModelScope.launch(Dispatchers.IO) {
+        val seq = searchSeq.incrementAndGet()
+        searchLaunchJob?.cancel()
+        searchLaunchJob = viewModelScope.launch(Dispatchers.IO) {
+            if (seq != searchSeq.get()) return@launch
             val existing = appDb.searchKeywordDao.get(displayKeyword)
             val entry = if (existing != null) {
                 existing.copy(usage = existing.usage + 1, lastUseTime = System.currentTimeMillis())
@@ -178,8 +191,9 @@ class InkSearchViewModel : ViewModel() {
                 SearchKeyword(word = displayKeyword, usage = 1, lastUseTime = System.currentTimeMillis())
             }
             appDb.searchKeywordDao.insert(entry)
+            if (seq != searchSeq.get()) return@launch
+            searchModel.search(seq, normalized)
         }
-        searchModel.search(System.currentTimeMillis(), normalized)
     }
 
     fun selectGroup(group: String?) {

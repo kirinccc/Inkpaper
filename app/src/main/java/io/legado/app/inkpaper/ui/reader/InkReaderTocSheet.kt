@@ -100,10 +100,12 @@ fun InkReaderTocSheet(
             appDb.bookChapterDao.getChapterList(book.bookUrl)
         }
     }
-    val bookmarks by appDb.bookmarkDao.flowByBook(book.name, book.author)
-        .collectAsStateWithLifecycle(initialValue = emptyList())
-    val highlights by appDb.bookHighlightDao.flowByBook(book.bookUrl)
-        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val bookmarks by remember(book.name, book.author) {
+        appDb.bookmarkDao.flowByBook(book.name, book.author)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val highlights by remember(book.bookUrl) {
+        appDb.bookHighlightDao.flowByBook(book.bookUrl)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
 
     val transitionState = remember { MutableTransitionState(false) }
     var pendingDismiss by remember { mutableStateOf(false) }
@@ -431,7 +433,7 @@ fun InkReaderTocSheet(
                                                 .weight(1f)
                                                 .fillMaxWidth(),
                                         ) {
-                                            items(bookmarks, key = { it.time }) { bookmark ->
+                                            items(bookmarks.distinctBy { it.time }, key = { it.time }) { bookmark ->
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
@@ -524,7 +526,7 @@ fun InkReaderTocSheet(
                                                 .weight(1f)
                                                 .fillMaxWidth(),
                                         ) {
-                                            items(highlights, key = { it.time }) { highlight ->
+                                            items(highlights.distinctBy { it.time }, key = { it.time }) { highlight ->
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()

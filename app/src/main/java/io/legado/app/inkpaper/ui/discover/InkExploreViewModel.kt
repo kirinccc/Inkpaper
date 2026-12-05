@@ -7,6 +7,7 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.SearchBook
 import io.legado.app.data.entities.rule.ExploreKind
 import io.legado.app.help.source.exploreKinds
+import io.legado.app.inkpaper.util.inkExceptionHandler
 import io.legado.app.model.webBook.WebBook
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -15,6 +16,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+internal fun mergeExploreBooks(
+    existing: List<SearchBook>,
+    incoming: List<SearchBook>,
+    reset: Boolean,
+): List<SearchBook> = (if (reset) incoming else existing + incoming).distinctBy { it.bookUrl }
 
 data class InkExploreUiState(
     val sourceName: String = "",
@@ -37,13 +44,31 @@ class InkExploreViewModel : ViewModel() {
     private var page = 1
     private var loadJob: Job? = null
 
+    private val exploreExceptionHandler = inkExceptionHandler("InkExplore") { error ->
+        _uiState.update {
+            it.copy(
+                isLoading = false,
+                isLoadingMore = false,
+                errorMessage = error.localizedMessage ?: "加载失败",
+            )
+        }
+    }
+
     fun init(sourceUrl: String) {
         if (currentSourceUrl == sourceUrl && bookSource != null) return
         currentSourceUrl = sourceUrl
         loadJob?.cancel()
-        loadJob = viewModelScope.launch(Dispatchers.IO) {
+        loadJob = viewModelScope.launch(Dispatchers.IO + exploreExceptionHandler) {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
-            val source = appDb.bookSourceDao.getBookSource(sourceUrl)
+            val result = runCatching { appDb.bookSourceDao.getBookSource(sourceUrl) }
+            if (result.isFailure) {
+                val error = result.exceptionOrNull()
+                _uiState.update {
+                    it.copy(isLoading = false, errorMessage = error?.localizedMessage ?: "加载书源失败")
+                }
+                return@launch
+            }
+            val source = result.getOrNull()
             if (source == null) {
                 _uiState.update {
                     it.copy(isLoading = false, errorMessage = "未找到该书源")
@@ -75,7 +100,7 @@ class InkExploreViewModel : ViewModel() {
     fun selectCategory(index: Int) {
         if (index == _uiState.value.selectedIndex && _uiState.value.books.isNotEmpty()) return
         loadJob?.cancel()
-        loadJob = viewModelScope.launch(Dispatchers.IO) {
+        loadJob = viewModelScope.launch(Dispatchers.IO + exploreExceptionHandler) {
             loadCategoryPage(index, reset = true)
         }
     }
@@ -84,14 +109,14 @@ class InkExploreViewModel : ViewModel() {
         val state = _uiState.value
         if (state.isLoading || state.isLoadingMore || !state.hasMore) return
         loadJob?.cancel()
-        loadJob = viewModelScope.launch(Dispatchers.IO) {
+        loadJob = viewModelScope.launch(Dispatchers.IO + exploreExceptionHandler) {
             loadCategoryPage(state.selectedIndex, reset = false)
         }
     }
 
     fun retry() {
         loadJob?.cancel()
-        loadJob = viewModelScope.launch(Dispatchers.IO) {
+        loadJob = viewModelScope.launch(Dispatchers.IO + exploreExceptionHandler) {
             loadCategoryPage(_uiState.value.selectedIndex, reset = true)
         }
     }
@@ -121,10 +146,11 @@ class InkExploreViewModel : ViewModel() {
         }.onSuccess { list ->
             list.forEach { it.releaseHtmlData() }
             if (list.isNotEmpty()) {
-                appDb.searchBookDao.insert(*list.toTypedArray())
+                //缓存写库失败不应阻断列表展示
+                runCatching { appDb.searchBookDao.insert(*list.toTypedArray()) }
             }
             _uiState.update { state ->
-                val merged = if (reset) list else (state.books + list).distinctBy { it.bookUrl }
+                val merged = mergeExploreBooks(state.books, list, reset)
                 state.copy(
                     books = merged,
                     isLoading = false,
